@@ -1,0 +1,13 @@
+<resources>
+    <string name="app_name">HaiTV</string>
+    <string name="splash_tagline">Streaming without limits</string>
+    <string name="loading_status">Connecting to HaiTV…</string>
+    <string name="offline_title">Signal Interrupted</string>
+    <string name="offline_description">We couldn\'t reach HaiTV right now. Check your internet connection and try again.</string>
+    <string name="offline_illustration_cd">Offline signal illustration</string>
+    <string name="retry_button">Retry Connection</string>
+    <string name="go_home_button">Back to Home</string>
+    <string name="reload_cd">Reload page</string>
+    <string name="brand_logo_cd">HaiTV Logo</string>
+    <string name="error_code_prefix">Error:</string>
+</resources>

@@ -1,0 +1,6 @@
+{
+  "name": "HaiTV",
+  "description": "HaiTV Android streaming app for haitv.vercel.app",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

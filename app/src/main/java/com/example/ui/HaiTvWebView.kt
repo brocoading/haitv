@@ -1,0 +1,238 @@
+package com.example.ui
+
+import android.annotation.SuppressLint
+import android.content.Intent
+import android.graphics.Bitmap
+import android.net.Uri
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.CookieManager
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+
+class HaiTvWebController {
+  internal var webView: WebView? = null
+  private var customViewCallback: WebChromeClient.CustomViewCallback? = null
+
+  fun goBack() {
+    webView?.let { if (it.canGoBack()) it.goBack() }
+  }
+
+  fun reload() {
+    webView?.reload()
+  }
+
+  fun loadHome(homeUrl: String) {
+    webView?.loadUrl(homeUrl)
+  }
+
+  internal fun attachCustomViewCallback(callback: WebChromeClient.CustomViewCallback?) {
+    customViewCallback = callback
+  }
+
+  fun exitFullscreen() {
+    customViewCallback?.onCustomViewHidden()
+    customViewCallback = null
+  }
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+fun HaiTvWebView(
+  homeUrl: String,
+  controller: HaiTvWebController,
+  onPageStarted: (String) -> Unit,
+  onProgressChanged: (Int) -> Unit,
+  onPageFinished: (String, Boolean) -> Unit,
+  onNavigationStateChanged: (Boolean) -> Unit,
+  onMainFrameError: (Int, String) -> Unit,
+  onShowFullscreenView: (View) -> Unit,
+  onHideFullscreenView: () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  val context = LocalContext.current
+  val lifecycleOwner = LocalLifecycleOwner.current
+
+  val fileChooserCallbackHolder = remember { arrayOfNulls<ValueCallback<Array<Uri>>>(1) }
+  val filePickerLauncher =
+    rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
+      val callback = fileChooserCallbackHolder[0]
+      fileChooserCallbackHolder[0] = null
+      callback?.onReceiveValue(uris.toTypedArray())
+    }
+
+  val webView =
+    remember(context) {
+      WebView.setWebContentsDebuggingEnabled(false)
+      WebView(context).apply {
+        layoutParams =
+          ViewGroup.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT,
+          )
+        setBackgroundColor(android.graphics.Color.parseColor("#080D20"))
+        isVerticalScrollBarEnabled = false
+        isHorizontalScrollBarEnabled = false
+        overScrollMode = View.OVER_SCROLL_NEVER
+
+        settings.apply {
+          javaScriptEnabled = true
+          domStorageEnabled = true
+          databaseEnabled = true
+          mediaPlaybackRequiresUserGesture = false
+          useWideViewPort = true
+          loadWithOverviewMode = true
+          cacheMode = WebSettings.LOAD_DEFAULT
+          mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+          setSupportZoom(false)
+          builtInZoomControls = false
+          displayZoomControls = false
+          javaScriptCanOpenWindowsAutomatically = true
+          setSupportMultipleWindows(false)
+          allowFileAccess = false
+          allowContentAccess = true
+        }
+
+        val cookieManager = CookieManager.getInstance()
+        cookieManager.setAcceptCookie(true)
+        cookieManager.setAcceptThirdPartyCookies(this, true)
+
+        webViewClient =
+          object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(
+              view: WebView?,
+              request: WebResourceRequest?,
+            ): Boolean {
+              val uri = request?.url ?: return false
+              val scheme = uri.scheme?.lowercase() ?: return false
+              if (scheme == "http" || scheme == "https") {
+                return false
+              }
+              return runCatching {
+                val intent =
+                  if (scheme == "intent") {
+                    Intent.parseUri(uri.toString(), Intent.URI_INTENT_SCHEME)
+                  } else {
+                    Intent(Intent.ACTION_VIEW, uri)
+                  }
+                context.startActivity(intent)
+                true
+              }.getOrDefault(true)
+            }
+
+            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+              super.onPageStarted(view, url, favicon)
+              if (url != null) {
+                onPageStarted(url)
+              }
+              onNavigationStateChanged(view?.canGoBack() == true)
+            }
+
+            override fun onPageCommitVisible(view: WebView?, url: String?) {
+              super.onPageCommitVisible(view, url)
+              if (url != null) {
+                onPageFinished(url, view?.canGoBack() == true)
+              }
+            }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+              super.onPageFinished(view, url)
+              if (url != null) {
+                onPageFinished(url, view?.canGoBack() == true)
+              }
+              CookieManager.getInstance().flush()
+            }
+
+            override fun onReceivedError(
+              view: WebView?,
+              request: WebResourceRequest?,
+              error: WebResourceError?,
+            ) {
+              super.onReceivedError(view, request, error)
+              if (request?.isForMainFrame == true) {
+                val code = error?.errorCode ?: ERROR_UNKNOWN
+                val desc = error?.description?.toString().orEmpty()
+                onMainFrameError(code, desc)
+              }
+            }
+          }
+
+        webChromeClient =
+          object : WebChromeClient() {
+            override fun onProgressChanged(view: WebView?, newProgress: Int) {
+              super.onProgressChanged(view, newProgress)
+              onProgressChanged(newProgress)
+            }
+
+            override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+              if (view == null) {
+                callback?.onCustomViewHidden()
+                return
+              }
+              controller.attachCustomViewCallback(callback)
+              onShowFullscreenView(view)
+            }
+
+            override fun onHideCustomView() {
+              controller.attachCustomViewCallback(null)
+              onHideFullscreenView()
+            }
+
+            override fun onShowFileChooser(
+              webView: WebView?,
+              filePathCallback: ValueCallback<Array<Uri>>?,
+              fileChooserParams: FileChooserParams?,
+            ): Boolean {
+              fileChooserCallbackHolder[0]?.onReceiveValue(null)
+              fileChooserCallbackHolder[0] = filePathCallback
+              val acceptType = fileChooserParams?.acceptTypes?.firstOrNull()?.takeIf { it.isNotBlank() }
+                ?: "*/*"
+              runCatching { filePickerLauncher.launch(acceptType) }
+                .onFailure {
+                  fileChooserCallbackHolder[0]?.onReceiveValue(null)
+                  fileChooserCallbackHolder[0] = null
+                }
+              return true
+            }
+          }
+
+        loadUrl(homeUrl)
+      }
+    }
+
+  DisposableEffect(lifecycleOwner, webView) {
+    controller.webView = webView
+    val observer = LifecycleEventObserver { _, event ->
+      when (event) {
+        Lifecycle.Event.ON_RESUME -> webView.onResume()
+        Lifecycle.Event.ON_PAUSE -> webView.onPause()
+        else -> Unit
+      }
+    }
+    lifecycleOwner.lifecycle.addObserver(observer)
+    onDispose {
+      lifecycleOwner.lifecycle.removeObserver(observer)
+      controller.webView = null
+      webView.stopLoading()
+      webView.destroy()
+    }
+  }
+
+  AndroidView(factory = { webView }, modifier = modifier)
+}
