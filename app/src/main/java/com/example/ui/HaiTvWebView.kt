@@ -322,6 +322,27 @@ fun HaiTvWebView(
   LaunchedEffect(webView) {
     HaiTvMediaCoordinator.snapshot.collect { snap ->
       webView.keepAliveInBackground = snap.hasActiveMedia && snap.isPlaying
+      if (
+        snap.hasActiveMedia &&
+        snap.isVideo &&
+        snap.isPlaying &&
+        snap.videoRectRightNorm > snap.videoRectLeftNorm &&
+        snap.videoRectBottomNorm > snap.videoRectTopNorm
+      ) {
+        val webRect = android.graphics.Rect()
+        if (webView.getGlobalVisibleRect(webRect) && webRect.width() > 0 && webRect.height() > 0) {
+          val left = (webRect.left + webRect.width() * snap.videoRectLeftNorm).toInt()
+          val top = (webRect.top + webRect.height() * snap.videoRectTopNorm).toInt()
+          val right = (webRect.left + webRect.width() * snap.videoRectRightNorm).toInt()
+          val bottom = (webRect.top + webRect.height() * snap.videoRectBottomNorm).toInt()
+          HaiTvMediaCoordinator.videoSourceRect =
+            if (right > left && bottom > top) android.graphics.Rect(left, top, right, bottom) else null
+        } else {
+          HaiTvMediaCoordinator.videoSourceRect = null
+        }
+      } else {
+        HaiTvMediaCoordinator.videoSourceRect = null
+      }
     }
   }
 
@@ -360,6 +381,10 @@ fun HaiTvWebView(
     lifecycleOwner.lifecycle.addObserver(observer)
     onDispose {
       lifecycleOwner.lifecycle.removeObserver(observer)
+      pendingPermissionRequestHolder[0]?.deny()
+      pendingPermissionRequestHolder[0] = null
+      fileChooserCallbackHolder[0]?.onReceiveValue(null)
+      fileChooserCallbackHolder[0] = null
       controller.webView = null
       HaiTvMediaCoordinator.clearMedia(context.applicationContext)
       webView.stopLoading()

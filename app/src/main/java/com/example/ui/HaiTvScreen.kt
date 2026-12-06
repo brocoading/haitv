@@ -60,6 +60,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -219,6 +220,7 @@ fun HaiTvScreen(
             !uiState.isInitialSplashVisible &&
             uiState.loadState !is WebLoadState.Error &&
             mediaSnapshot.hasActiveMedia &&
+            mediaSnapshot.isPlaying &&
             mediaSnapshot.isVideo,
         enter = fadeIn(tween(180)),
         exit = fadeOut(tween(180)),
@@ -256,19 +258,26 @@ fun HaiTvScreen(
     }
 
     if (fullscreenView != null) {
+      val activeCustomView = fullscreenView!!
       Box(
         modifier =
           Modifier.fillMaxSize()
             .background(Color.Black)
             .testTag("fullscreen_video_container"),
       ) {
-        FullscreenVideoContainer(
-          customView = fullscreenView!!,
-          modifier = Modifier.fillMaxSize(),
-        )
+        key(activeCustomView) {
+          FullscreenVideoContainer(
+            customView = activeCustomView,
+            modifier = Modifier.fillMaxSize(),
+          )
+        }
 
         if (!isInPipMode) {
           FullscreenOverlayControls(
+            canEnterPip =
+              mediaSnapshot.hasActiveMedia &&
+                mediaSnapshot.isPlaying &&
+                mediaSnapshot.isVideo,
             onEnterPip = onEnterPip,
             onExitFullscreen = {
               webController.exitFullscreen()
@@ -310,6 +319,7 @@ private fun PipQuickActionPill(onEnterPip: () -> Unit) {
 
 @Composable
 private fun FullscreenOverlayControls(
+  canEnterPip: Boolean,
   onEnterPip: () -> Unit,
   onExitFullscreen: () -> Unit,
   modifier: Modifier = Modifier,
@@ -321,16 +331,18 @@ private fun FullscreenOverlayControls(
     modifier = modifier,
   ) {
     Row(verticalAlignment = Alignment.CenterVertically) {
-      IconButton(
-        onClick = onEnterPip,
-        modifier = Modifier.size(48.dp).testTag("fullscreen_pip_button"),
-      ) {
-        Icon(
-          imageVector = Icons.Rounded.PictureInPictureAlt,
-          contentDescription = stringResource(id = R.string.pip_enter_cd),
-          tint = Color.White,
-          modifier = Modifier.size(22.dp),
-        )
+      if (canEnterPip) {
+        IconButton(
+          onClick = onEnterPip,
+          modifier = Modifier.size(48.dp).testTag("fullscreen_pip_button"),
+        ) {
+          Icon(
+            imageVector = Icons.Rounded.PictureInPictureAlt,
+            contentDescription = stringResource(id = R.string.pip_enter_cd),
+            tint = Color.White,
+            modifier = Modifier.size(22.dp),
+          )
+        }
       }
       IconButton(
         onClick = onExitFullscreen,
@@ -609,6 +621,9 @@ private fun FullscreenVideoContainer(
           ),
         )
       }
+    },
+    onRelease = { container ->
+      container.removeAllViews()
     },
     modifier = modifier,
   )

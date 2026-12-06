@@ -12,6 +12,10 @@ data class MediaPlaybackSnapshot(
   val durationMs: Long = 0L,
   val videoWidth: Int = 16,
   val videoHeight: Int = 9,
+  val videoRectLeftNorm: Float = 0f,
+  val videoRectTopNorm: Float = 0f,
+  val videoRectRightNorm: Float = 0f,
+  val videoRectBottomNorm: Float = 0f,
 )
 
 enum class MediaCommand {

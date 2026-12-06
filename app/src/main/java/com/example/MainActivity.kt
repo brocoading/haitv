@@ -1,6 +1,7 @@
 package com.example
 
 import android.app.PictureInPictureParams
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
@@ -40,6 +41,24 @@ class MainActivity : ComponentActivity() {
           }
         }
       }
+      lifecycleScope.launch {
+        repeatOnLifecycle(Lifecycle.State.STARTED) {
+          HaiTvMediaCoordinator.pipRequests.collect { enter ->
+            if (enter) {
+              enterPipModeIfSupported()
+            } else {
+              HaiTvMediaCoordinator.dispatchCommand(MediaCommand.EXIT_PIP_LAYOUT)
+              if (isInPictureInPictureMode) {
+                val restoreIntent =
+                  Intent(this@MainActivity, MainActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+                  }
+                runCatching { startActivity(restoreIntent) }
+              }
+            }
+          }
+        }
+      }
     }
 
     setContent {
@@ -66,7 +85,10 @@ class MainActivity : ComponentActivity() {
     super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
     HaiTvMediaCoordinator.setPipMode(isInPictureInPictureMode)
     if (isInPictureInPictureMode) {
-      HaiTvMediaCoordinator.dispatchCommand(MediaCommand.ENTER_PIP_LAYOUT)
+      val snapshot = HaiTvMediaCoordinator.snapshot.value
+      if (snapshot.hasActiveMedia && snapshot.isVideo) {
+        HaiTvMediaCoordinator.dispatchCommand(MediaCommand.ENTER_PIP_LAYOUT)
+      }
     } else {
       HaiTvMediaCoordinator.dispatchCommand(MediaCommand.EXIT_PIP_LAYOUT)
     }
@@ -75,7 +97,9 @@ class MainActivity : ComponentActivity() {
   fun enterPipModeIfSupported(): Boolean {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
     if (!packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) return false
-    val params = buildPipParams(HaiTvMediaCoordinator.snapshot.value)
+    val snapshot = HaiTvMediaCoordinator.snapshot.value
+    if (!snapshot.hasActiveMedia || !snapshot.isPlaying || !snapshot.isVideo) return false
+    val params = buildPipParams(snapshot)
     return runCatching { enterPictureInPictureMode(params) }.getOrDefault(false)
   }
 
@@ -105,6 +129,11 @@ class MainActivity : ComponentActivity() {
       PictureInPictureParams.Builder()
         .setAspectRatio(clampedRatio)
         .setActions(HaiTvMediaService.buildPipRemoteActions(this, snapshot.isPlaying))
+
+    val sourceRect = HaiTvMediaCoordinator.videoSourceRect
+    if (sourceRect != null && sourceRect.width() > 0 && sourceRect.height() > 0) {
+      builder.setSourceRectHint(sourceRect)
+    }
 
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
       builder.setAutoEnterEnabled(snapshot.hasActiveMedia && snapshot.isPlaying && snapshot.isVideo)
