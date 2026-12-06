@@ -25,6 +25,7 @@ import androidx.annotation.RequiresApi
 import androidx.core.app.ServiceCompat
 import com.example.MainActivity
 import com.example.R
+import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import kotlinx.coroutines.CoroutineScope
@@ -47,6 +48,11 @@ class HaiTvMediaService : Service() {
   private var cachedArtworkBitmap: Bitmap? = null
   private var fallbackArtworkBitmap: Bitmap? = null
   private var artworkJob: Job? = null
+  private var lastMetaTitle: String = ""
+  private var lastMetaSubtitle: String = ""
+  private var lastMetaDurationMs: Long = -1L
+  private var lastMetaArtwork: Bitmap? = null
+  private var lastNotifIsPlaying: Boolean? = null
 
   private val noisyReceiver =
     object : BroadcastReceiver() {
@@ -179,30 +185,33 @@ class HaiTvMediaService : Service() {
     }
 
     val artwork = cachedArtworkBitmap ?: fallbackArtworkBitmap
-    val metadataBuilder =
-      MediaMetadata.Builder()
-        .putString(
-          MediaMetadata.METADATA_KEY_TITLE,
-          snapshot.title.ifBlank { getString(R.string.default_media_title) },
-        )
-        .putString(
-          MediaMetadata.METADATA_KEY_ARTIST,
-          snapshot.subtitle.ifBlank { getString(R.string.default_media_subtitle) },
-        )
-        .putString(
-          MediaMetadata.METADATA_KEY_DISPLAY_TITLE,
-          snapshot.title.ifBlank { getString(R.string.default_media_title) },
-        )
-        .putString(
-          MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE,
-          snapshot.subtitle.ifBlank { getString(R.string.default_media_subtitle) },
-        )
-    if (snapshot.durationMs > 0L) {
-      metadataBuilder.putLong(MediaMetadata.METADATA_KEY_DURATION, snapshot.durationMs)
-    }
-    if (artwork != null) {
-      metadataBuilder.putBitmap(MediaMetadata.METADATA_KEY_ART, artwork)
-      metadataBuilder.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, artwork)
+    val resolvedTitle = snapshot.title.ifBlank { getString(R.string.default_media_title) }
+    val resolvedSubtitle = snapshot.subtitle.ifBlank { getString(R.string.default_media_subtitle) }
+    val metadataChanged =
+      resolvedTitle != lastMetaTitle ||
+        resolvedSubtitle != lastMetaSubtitle ||
+        snapshot.durationMs != lastMetaDurationMs ||
+        artwork !== lastMetaArtwork
+
+    if (metadataChanged) {
+      val metadataBuilder =
+        MediaMetadata.Builder()
+          .putString(MediaMetadata.METADATA_KEY_TITLE, resolvedTitle)
+          .putString(MediaMetadata.METADATA_KEY_ARTIST, resolvedSubtitle)
+          .putString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE, resolvedTitle)
+          .putString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE, resolvedSubtitle)
+      if (snapshot.durationMs > 0L) {
+        metadataBuilder.putLong(MediaMetadata.METADATA_KEY_DURATION, snapshot.durationMs)
+      }
+      if (artwork != null) {
+        metadataBuilder.putBitmap(MediaMetadata.METADATA_KEY_ART, artwork)
+        metadataBuilder.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, artwork)
+      }
+      mediaSession.setMetadata(metadataBuilder.build())
+      lastMetaTitle = resolvedTitle
+      lastMetaSubtitle = resolvedSubtitle
+      lastMetaDurationMs = snapshot.durationMs
+      lastMetaArtwork = artwork
     }
 
     val actions =
@@ -224,15 +233,18 @@ class HaiTvMediaService : Service() {
         )
         .build()
 
-    mediaSession.setMetadata(metadataBuilder.build())
     mediaSession.setPlaybackState(playbackState)
     mediaSession.isActive = true
 
-    val notification = buildNotification(snapshot)
-    if (!isForegroundActive) {
-      startForegroundCompat(notification)
-    } else {
-      notificationManager.notify(NOTIFICATION_ID, notification)
+    val notificationChanged = !isForegroundActive || metadataChanged || lastNotifIsPlaying != snapshot.isPlaying
+    if (notificationChanged) {
+      lastNotifIsPlaying = snapshot.isPlaying
+      val notification = buildNotification(snapshot)
+      if (!isForegroundActive) {
+        startForegroundCompat(notification)
+      } else {
+        notificationManager.notify(NOTIFICATION_ID, notification)
+      }
     }
   }
 
@@ -251,6 +263,15 @@ class HaiTvMediaService : Service() {
   private fun stopMediaSessionAndService() {
     unregisterNoisyReceiver()
     releaseWakeLock()
+    artworkJob?.cancel()
+    artworkJob = null
+    cachedArtworkUrl = ""
+    cachedArtworkBitmap = null
+    lastNotifIsPlaying = null
+    lastMetaTitle = ""
+    lastMetaSubtitle = ""
+    lastMetaDurationMs = -1L
+    lastMetaArtwork = null
     mediaSession.isActive = false
     ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
     isForegroundActive = false
@@ -375,7 +396,25 @@ class HaiTvMediaService : Service() {
                 readTimeout = 4000
                 instanceFollowRedirects = true
               }
-            connection.inputStream.use { stream -> BitmapFactory.decodeStream(stream) }
+            try {
+              val bytes =
+                connection.inputStream.use { stream ->
+                  val out = ByteArrayOutputStream()
+                  val buf = ByteArray(8192)
+                  var total = 0
+                  val maxBytes = 2 * 1024 * 1024
+                  while (total < maxBytes) {
+                    val read = stream.read(buf)
+                    if (read <= 0) break
+                    out.write(buf, 0, read)
+                    total += read
+                  }
+                  out.toByteArray()
+                }
+              decodeSampledBitmap(bytes, 256, 256)
+            } finally {
+              connection.disconnect()
+            }
           }.getOrNull()
         if (decoded != null && cachedArtworkUrl == urlString) {
           cachedArtworkBitmap = decoded
@@ -385,6 +424,23 @@ class HaiTvMediaService : Service() {
           }
         }
       }
+  }
+
+  private fun decodeSampledBitmap(bytes: ByteArray, maxW: Int, maxH: Int): Bitmap? {
+    if (bytes.isEmpty()) return null
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+    var sampleSize = 1
+    while ((bounds.outWidth / sampleSize) > maxW * 2 || (bounds.outHeight / sampleSize) > maxH * 2) {
+      sampleSize *= 2
+    }
+    val opts =
+      BitmapFactory.Options().apply {
+        inSampleSize = sampleSize
+        inPreferredConfig = Bitmap.Config.RGB_565
+      }
+    return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
   }
 
   private fun registerNoisyReceiver() {

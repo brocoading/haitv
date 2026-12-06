@@ -4,6 +4,8 @@ import android.Manifest
 import android.app.Activity
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.Network
 import android.os.Build
 import android.view.View
 import android.view.ViewGroup
@@ -26,6 +28,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -33,6 +36,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
@@ -41,8 +45,10 @@ import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.FullscreenExit
 import androidx.compose.material.icons.rounded.Home
@@ -100,6 +106,8 @@ fun HaiTvScreen(
   val uiState by viewModel.uiState.collectAsStateWithLifecycle()
   val mediaSnapshot by HaiTvMediaCoordinator.snapshot.collectAsStateWithLifecycle()
   val isInPipMode by HaiTvMediaCoordinator.isInPipMode.collectAsStateWithLifecycle()
+  val isPipTransitioning by HaiTvMediaCoordinator.isPipTransitioning.collectAsStateWithLifecycle()
+  val isFullscreenForPip = isInPipMode || isPipTransitioning
   val webController = remember { HaiTvWebController() }
   var fullscreenView by remember { mutableStateOf<View?>(null) }
   val context = LocalContext.current
@@ -124,12 +132,51 @@ fun HaiTvScreen(
     }
   }
 
-  DisposableEffect(fullscreenView) {
+  val isErrorState = uiState.loadState is WebLoadState.Error
+  DisposableEffect(isErrorState) {
+    if (!isErrorState) {
+      onDispose {}
+    } else {
+      val cm = context.getSystemService(ConnectivityManager::class.java)
+      val startedDisconnected = cm?.activeNetwork == null
+      var sawDisconnect = startedDisconnected
+      var didAutoRetry = false
+      val callback =
+        object : ConnectivityManager.NetworkCallback() {
+          override fun onLost(network: Network) {
+            sawDisconnect = true
+          }
+
+          override fun onAvailable(network: Network) {
+            if (sawDisconnect && !didAutoRetry) {
+              didAutoRetry = true
+              (context as? Activity)?.runOnUiThread {
+                viewModel.prepareRetry()
+                webController.reload()
+              }
+            }
+          }
+        }
+      val registered =
+        if (cm != null) {
+          runCatching { cm.registerDefaultNetworkCallback(callback) }.isSuccess
+        } else {
+          false
+        }
+      onDispose {
+        if (registered && cm != null) {
+          runCatching { cm.unregisterNetworkCallback(callback) }
+        }
+      }
+    }
+  }
+
+  DisposableEffect(fullscreenView, isInPipMode) {
     val activity = context as? Activity
     val window = activity?.window
     if (activity != null && window != null) {
       val controller = WindowCompat.getInsetsController(window, window.decorView)
-      if (fullscreenView != null) {
+      if (fullscreenView != null && !isInPipMode) {
         controller.systemBarsBehavior =
           WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         controller.hide(WindowInsetsCompat.Type.systemBars())
@@ -144,7 +191,9 @@ fun HaiTvScreen(
           activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         }
       } else {
-        controller.show(WindowInsetsCompat.Type.systemBars())
+        if (!isInPipMode) {
+          controller.show(WindowInsetsCompat.Type.systemBars())
+        }
         activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
       }
     }
@@ -170,7 +219,7 @@ fun HaiTvScreen(
   Box(
     modifier =
       Modifier.fillMaxSize()
-        .background(if (isInPipMode) Color.Black else MaterialTheme.colorScheme.background),
+        .background(if (isFullscreenForPip) Color.Black else MaterialTheme.colorScheme.background),
   ) {
     val contentModifier =
       if (isInPipMode) {
@@ -202,7 +251,7 @@ fun HaiTvScreen(
 
       AnimatedVisibility(
         visible =
-          !isInPipMode &&
+          !isFullscreenForPip &&
             uiState.isPageLoading &&
             !uiState.isInitialSplashVisible &&
             uiState.loadState !is WebLoadState.Error,
@@ -215,7 +264,7 @@ fun HaiTvScreen(
 
       AnimatedVisibility(
         visible =
-          !isInPipMode &&
+          !isFullscreenForPip &&
             fullscreenView == null &&
             !uiState.isInitialSplashVisible &&
             uiState.loadState !is WebLoadState.Error &&
@@ -230,7 +279,7 @@ fun HaiTvScreen(
       }
 
       AnimatedVisibility(
-        visible = !isInPipMode && uiState.loadState is WebLoadState.Error,
+        visible = !isFullscreenForPip && uiState.loadState is WebLoadState.Error,
         enter = fadeIn(tween(220)),
         exit = fadeOut(tween(180)),
       ) {
@@ -249,7 +298,7 @@ fun HaiTvScreen(
       }
 
       AnimatedVisibility(
-        visible = !isInPipMode && uiState.isInitialSplashVisible,
+        visible = !isFullscreenForPip && uiState.isInitialSplashVisible,
         enter = fadeIn(tween(120)),
         exit = fadeOut(tween(280)),
       ) {
@@ -257,8 +306,7 @@ fun HaiTvScreen(
       }
     }
 
-    if (fullscreenView != null) {
-      val activeCustomView = fullscreenView!!
+    fullscreenView?.let { activeCustomView ->
       Box(
         modifier =
           Modifier.fillMaxSize()
@@ -272,7 +320,7 @@ fun HaiTvScreen(
           )
         }
 
-        if (!isInPipMode) {
+        if (!isFullscreenForPip) {
           FullscreenOverlayControls(
             canEnterPip =
               mediaSnapshot.hasActiveMedia &&
@@ -399,7 +447,7 @@ private fun HaiTvSplashOverlay(progress: Int) {
       label = "pulse_alpha",
     )
 
-  Box(
+  BoxWithConstraints(
     modifier =
       Modifier.fillMaxSize()
         .background(MidnightBg)
@@ -424,17 +472,25 @@ private fun HaiTvSplashOverlay(progress: Int) {
         .testTag("splash_overlay"),
     contentAlignment = Alignment.Center,
   ) {
+    val isCompactHeight = maxHeight < 440.dp
+    val logoSize = if (isCompactHeight) 76.dp else 104.dp
+    val titleGap = if (isCompactHeight) 14.dp else 24.dp
+    val progressGap = if (isCompactHeight) 18.dp else 32.dp
+
     Column(
       horizontalAlignment = Alignment.CenterHorizontally,
       verticalArrangement = Arrangement.Center,
-      modifier = Modifier.padding(24.dp),
+      modifier =
+        Modifier.fillMaxWidth()
+          .verticalScroll(rememberScrollState())
+          .padding(horizontal = 24.dp, vertical = 16.dp),
     ) {
       Surface(
         shape = RoundedCornerShape(28.dp),
         color = Color.Transparent,
         tonalElevation = 8.dp,
         shadowElevation = 16.dp,
-        modifier = Modifier.size(104.dp),
+        modifier = Modifier.size(logoSize),
       ) {
         Image(
           painter = painterResource(id = R.drawable.ic_haitv_logo),
@@ -444,7 +500,7 @@ private fun HaiTvSplashOverlay(progress: Int) {
         )
       }
 
-      Spacer(modifier = Modifier.height(24.dp))
+      Spacer(modifier = Modifier.height(titleGap))
 
       Text(
         text = stringResource(id = R.string.app_name),
@@ -458,9 +514,10 @@ private fun HaiTvSplashOverlay(progress: Int) {
         text = stringResource(id = R.string.splash_tagline),
         style = MaterialTheme.typography.bodyMedium,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
+        textAlign = TextAlign.Center,
       )
 
-      Spacer(modifier = Modifier.height(32.dp))
+      Spacer(modifier = Modifier.height(progressGap))
 
       val animatedFraction by
         animateFloatAsState(
@@ -502,105 +559,158 @@ private fun OfflineErrorOverlay(
   onRetry: () -> Unit,
   onGoHome: () -> Unit,
 ) {
-  Box(
+  BoxWithConstraints(
     modifier =
       Modifier.fillMaxSize()
         .background(MaterialTheme.colorScheme.background)
-        .padding(horizontal = 24.dp, vertical = 32.dp)
+        .verticalScroll(rememberScrollState())
+        .padding(horizontal = 24.dp, vertical = 20.dp)
         .testTag("offline_error_overlay"),
     contentAlignment = Alignment.Center,
   ) {
-    Column(
-      horizontalAlignment = Alignment.CenterHorizontally,
-      verticalArrangement = Arrangement.Center,
-      modifier = Modifier.fillMaxWidth().widthIn(max = 460.dp),
-    ) {
-      Image(
-        painter = painterResource(id = R.drawable.img_offline_cinema_1796110155032),
-        contentDescription = stringResource(id = R.string.offline_illustration_cd),
-        contentScale = ContentScale.Crop,
-        modifier =
-          Modifier.fillMaxWidth()
-            .height(210.dp)
-            .clip(MaterialTheme.shapes.large),
-      )
+    val useTwoColumn = maxWidth >= 600.dp || (maxWidth > maxHeight && maxHeight < 480.dp)
+    val imageMaxHeight = if (maxHeight < 520.dp) 140.dp else 210.dp
 
-      Spacer(modifier = Modifier.height(28.dp))
-
-      Text(
-        text = stringResource(id = R.string.offline_title),
-        style = MaterialTheme.typography.headlineMedium,
-        color = MaterialTheme.colorScheme.onBackground,
-        textAlign = TextAlign.Center,
-      )
-
-      Spacer(modifier = Modifier.height(12.dp))
-
-      Text(
-        text = stringResource(id = R.string.offline_description),
-        style = MaterialTheme.typography.bodyLarge,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-        textAlign = TextAlign.Center,
-      )
-
-      if (errorDescription.isNotBlank()) {
-        Spacer(modifier = Modifier.height(14.dp))
-        Surface(
-          shape = MaterialTheme.shapes.small,
-          color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+    if (useTwoColumn) {
+      Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(28.dp),
+        modifier = Modifier.fillMaxWidth().widthIn(max = 820.dp),
+      ) {
+        Image(
+          painter = painterResource(id = R.drawable.img_offline_cinema_1796110155032),
+          contentDescription = stringResource(id = R.string.offline_illustration_cd),
+          contentScale = ContentScale.Crop,
+          modifier =
+            Modifier.weight(1f)
+              .heightIn(min = 140.dp, max = 240.dp)
+              .clip(MaterialTheme.shapes.large),
+        )
+        Column(
+          horizontalAlignment = Alignment.Start,
+          verticalArrangement = Arrangement.Center,
+          modifier = Modifier.weight(1f),
         ) {
-          Text(
-            text = "${stringResource(id = R.string.error_code_prefix)} $errorDescription",
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+          OfflineErrorDetails(
+            errorDescription = errorDescription,
+            centered = false,
+            onRetry = onRetry,
+            onGoHome = onGoHome,
           )
         }
       }
-
-      Spacer(modifier = Modifier.height(28.dp))
-
-      Button(
-        onClick = onRetry,
-        shape = MaterialTheme.shapes.medium,
-        colors =
-          ButtonDefaults.buttonColors(
-            containerColor = MaterialTheme.colorScheme.primary,
-            contentColor = MaterialTheme.colorScheme.onPrimary,
-          ),
-        modifier = Modifier.fillMaxWidth().height(52.dp).testTag("retry_button"),
+    } else {
+      Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+        modifier = Modifier.fillMaxWidth().widthIn(max = 460.dp),
       ) {
-        Icon(
-          imageVector = Icons.Rounded.Refresh,
-          contentDescription = null,
-          modifier = Modifier.size(20.dp),
+        Image(
+          painter = painterResource(id = R.drawable.img_offline_cinema_1796110155032),
+          contentDescription = stringResource(id = R.string.offline_illustration_cd),
+          contentScale = ContentScale.Crop,
+          modifier =
+            Modifier.fillMaxWidth()
+              .heightIn(min = 120.dp, max = imageMaxHeight)
+              .clip(MaterialTheme.shapes.large),
         )
-        Spacer(modifier = Modifier.width(8.dp))
-        Text(
-          text = stringResource(id = R.string.retry_button),
-          style = MaterialTheme.typography.labelLarge,
-        )
-      }
 
-      Spacer(modifier = Modifier.height(12.dp))
+        Spacer(modifier = Modifier.height(22.dp))
 
-      OutlinedButton(
-        onClick = onGoHome,
-        shape = MaterialTheme.shapes.medium,
-        modifier = Modifier.fillMaxWidth().height(52.dp).testTag("home_button"),
-      ) {
-        Icon(
-          imageVector = Icons.Rounded.Home,
-          contentDescription = null,
-          modifier = Modifier.size(20.dp),
-        )
-        Spacer(modifier = Modifier.width(8.dp))
-        Text(
-          text = stringResource(id = R.string.go_home_button),
-          style = MaterialTheme.typography.labelLarge,
+        OfflineErrorDetails(
+          errorDescription = errorDescription,
+          centered = true,
+          onRetry = onRetry,
+          onGoHome = onGoHome,
         )
       }
     }
+  }
+}
+
+@Composable
+private fun OfflineErrorDetails(
+  errorDescription: String,
+  centered: Boolean,
+  onRetry: () -> Unit,
+  onGoHome: () -> Unit,
+) {
+  val textAlign = if (centered) TextAlign.Center else TextAlign.Start
+
+  Text(
+    text = stringResource(id = R.string.offline_title),
+    style = MaterialTheme.typography.headlineMedium,
+    color = MaterialTheme.colorScheme.onBackground,
+    textAlign = textAlign,
+    modifier = Modifier.fillMaxWidth(),
+  )
+
+  Spacer(modifier = Modifier.height(10.dp))
+
+  Text(
+    text = stringResource(id = R.string.offline_description),
+    style = MaterialTheme.typography.bodyLarge,
+    color = MaterialTheme.colorScheme.onSurfaceVariant,
+    textAlign = textAlign,
+    modifier = Modifier.fillMaxWidth(),
+  )
+
+  if (errorDescription.isNotBlank()) {
+    Spacer(modifier = Modifier.height(12.dp))
+    Surface(
+      shape = MaterialTheme.shapes.small,
+      color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+    ) {
+      Text(
+        text = "${stringResource(id = R.string.error_code_prefix)} $errorDescription",
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+      )
+    }
+  }
+
+  Spacer(modifier = Modifier.height(22.dp))
+
+  Button(
+    onClick = onRetry,
+    shape = MaterialTheme.shapes.medium,
+    colors =
+      ButtonDefaults.buttonColors(
+        containerColor = MaterialTheme.colorScheme.primary,
+        contentColor = MaterialTheme.colorScheme.onPrimary,
+      ),
+    modifier = Modifier.fillMaxWidth().height(52.dp).testTag("retry_button"),
+  ) {
+    Icon(
+      imageVector = Icons.Rounded.Refresh,
+      contentDescription = null,
+      modifier = Modifier.size(20.dp),
+    )
+    Spacer(modifier = Modifier.width(8.dp))
+    Text(
+      text = stringResource(id = R.string.retry_button),
+      style = MaterialTheme.typography.labelLarge,
+    )
+  }
+
+  Spacer(modifier = Modifier.height(12.dp))
+
+  OutlinedButton(
+    onClick = onGoHome,
+    shape = MaterialTheme.shapes.medium,
+    modifier = Modifier.fillMaxWidth().height(52.dp).testTag("home_button"),
+  ) {
+    Icon(
+      imageVector = Icons.Rounded.Home,
+      contentDescription = null,
+      modifier = Modifier.size(20.dp),
+    )
+    Spacer(modifier = Modifier.width(8.dp))
+    Text(
+      text = stringResource(id = R.string.go_home_button),
+      style = MaterialTheme.typography.labelLarge,
+    )
   }
 }
 

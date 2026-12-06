@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Rect
 import androidx.core.content.ContextCompat
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -24,15 +25,71 @@ object HaiTvMediaCoordinator {
   private val _isInPipMode = MutableStateFlow(false)
   val isInPipMode: StateFlow<Boolean> = _isInPipMode.asStateFlow()
 
+  private val _isPipTransitioning = MutableStateFlow(false)
+  val isPipTransitioning: StateFlow<Boolean> = _isPipTransitioning.asStateFlow()
+
   @Volatile var videoSourceRect: Rect? = null
   @Volatile private var isServiceRunning = false
+  private val serviceStartPending = AtomicBoolean(false)
+  @Volatile private var prePipPreparer: ((fromUserLeave: Boolean, onReady: () -> Unit) -> Unit)? = null
+  @Volatile private var pipFrameCommitListener: ((String?) -> Unit)? = null
+  @Volatile private var webViewRectProvider: (() -> Rect?)? = null
+  @Volatile private var webViewRefreshAction: (() -> Unit)? = null
+  @Volatile private var webViewTrimMemoryAction: ((Int) -> Unit)? = null
+
+  fun registerPrePipPreparer(preparer: ((fromUserLeave: Boolean, onReady: () -> Unit) -> Unit)?) {
+    prePipPreparer = preparer
+  }
+
+  fun registerPipFrameCommitListener(listener: ((String?) -> Unit)?) {
+    pipFrameCommitListener = listener
+  }
+
+  fun registerWebViewRectProvider(provider: (() -> Rect?)?) {
+    webViewRectProvider = provider
+  }
+
+  fun registerWebViewRefreshAction(action: (() -> Unit)?) {
+    webViewRefreshAction = action
+  }
+
+  fun registerWebViewTrimMemoryAction(action: ((Int) -> Unit)?) {
+    webViewTrimMemoryAction = action
+  }
+
+  fun trimMemory(level: Int) {
+    webViewTrimMemoryAction?.invoke(level)
+  }
+
+  fun requestWebViewRefresh() {
+    webViewRefreshAction?.invoke()
+  }
+
+  fun captureLiveVideoSourceRect(): Rect? = webViewRectProvider?.invoke() ?: videoSourceRect
+
+  fun notifyPipLayoutCommitted(token: String?) {
+    pipFrameCommitListener?.invoke(token)
+  }
+
+  fun preparePipLayoutAndRun(fromUserLeave: Boolean = false, onReady: () -> Unit) {
+    _isPipTransitioning.value = true
+    val preparer = prePipPreparer
+    if (preparer != null) {
+      preparer(fromUserLeave, onReady)
+    } else {
+      dispatchCommand(MediaCommand.ENTER_PIP_LAYOUT)
+      onReady()
+    }
+  }
 
   fun markServiceRunning() {
     isServiceRunning = true
+    serviceStartPending.set(false)
   }
 
   fun markServiceStopped() {
     isServiceRunning = false
+    serviceStartPending.set(false)
   }
 
   fun updateSnapshot(appContext: Context, next: MediaPlaybackSnapshot) {
@@ -40,12 +97,18 @@ object HaiTvMediaCoordinator {
     _snapshot.value = next
 
     if (next.hasActiveMedia && next.isPlaying && !isServiceRunning) {
-      val intent =
-        Intent(appContext, HaiTvMediaService::class.java).apply {
-          action = HaiTvMediaService.ACTION_SYNC_STATE
+      if (serviceStartPending.compareAndSet(false, true)) {
+        val intent =
+          Intent(appContext, HaiTvMediaService::class.java).apply {
+            action = HaiTvMediaService.ACTION_SYNC_STATE
+          }
+        val started = runCatching { ContextCompat.startForegroundService(appContext, intent) }.isSuccess
+        if (!started) {
+          serviceStartPending.set(false)
         }
-      runCatching { ContextCompat.startForegroundService(appContext, intent) }
-    } else if (!next.hasActiveMedia && previous.hasActiveMedia && isServiceRunning) {
+      }
+    } else if (!next.hasActiveMedia && previous.hasActiveMedia && (isServiceRunning || serviceStartPending.get())) {
+      serviceStartPending.set(false)
       val intent =
         Intent(appContext, HaiTvMediaService::class.java).apply {
           action = HaiTvMediaService.ACTION_STOP
@@ -63,11 +126,19 @@ object HaiTvMediaCoordinator {
   }
 
   fun setPipMode(inPip: Boolean) {
+    if (inPip) {
+      _isPipTransitioning.value = false
+    }
     _isInPipMode.value = inPip
+  }
+
+  fun setPipTransitioning(transitioning: Boolean) {
+    _isPipTransitioning.value = transitioning
   }
 
   fun clearMedia(appContext: Context) {
     _snapshot.value = MediaPlaybackSnapshot()
+    _isPipTransitioning.value = false
     videoSourceRect = null
     if (isServiceRunning) {
       val intent =

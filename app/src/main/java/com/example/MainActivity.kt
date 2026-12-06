@@ -23,6 +23,7 @@ import com.example.media.MediaPlaybackSnapshot
 import com.example.ui.HaiTvScreen
 import com.example.ui.theme.HaiTvTheme
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChangedBy
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -36,9 +37,21 @@ class MainActivity : ComponentActivity() {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
       lifecycleScope.launch {
         repeatOnLifecycle(Lifecycle.State.STARTED) {
-          HaiTvMediaCoordinator.snapshot.collectLatest { snapshot ->
-            updatePipParamsIfSupported(snapshot)
-          }
+          HaiTvMediaCoordinator.snapshot
+            .distinctUntilChangedBy { snap ->
+              listOf(
+                snap.hasActiveMedia,
+                snap.isPlaying,
+                snap.isVideo,
+                snap.videoWidth,
+                snap.videoHeight,
+              )
+            }
+            .collectLatest { snapshot ->
+              if (!HaiTvMediaCoordinator.isPipTransitioning.value) {
+                updatePipParamsIfSupported(snapshot)
+              }
+            }
         }
       }
       lifecycleScope.launch {
@@ -68,12 +81,27 @@ class MainActivity : ComponentActivity() {
     }
   }
 
+  override fun onTrimMemory(level: Int) {
+    super.onTrimMemory(level)
+    HaiTvMediaCoordinator.trimMemory(level)
+  }
+
+  override fun onResume() {
+    super.onResume()
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !isInPictureInPictureMode) {
+      if (HaiTvMediaCoordinator.isPipTransitioning.value) {
+        HaiTvMediaCoordinator.setPipTransitioning(false)
+        HaiTvMediaCoordinator.dispatchCommand(MediaCommand.EXIT_PIP_LAYOUT)
+      }
+    }
+  }
+
   override fun onUserLeaveHint() {
     super.onUserLeaveHint()
-    if (Build.VERSION.SDK_INT in Build.VERSION_CODES.O until Build.VERSION_CODES.S) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
       val snapshot = HaiTvMediaCoordinator.snapshot.value
       if (snapshot.hasActiveMedia && snapshot.isPlaying && snapshot.isVideo && !isInPictureInPictureMode) {
-        enterPipModeIfSupported()
+        enterPipModeIfSupported(fromUserLeave = true)
       }
     }
   }
@@ -83,6 +111,7 @@ class MainActivity : ComponentActivity() {
     newConfig: Configuration,
   ) {
     super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+    HaiTvMediaCoordinator.setPipTransitioning(false)
     HaiTvMediaCoordinator.setPipMode(isInPictureInPictureMode)
     if (isInPictureInPictureMode) {
       val snapshot = HaiTvMediaCoordinator.snapshot.value
@@ -91,21 +120,39 @@ class MainActivity : ComponentActivity() {
       }
     } else {
       HaiTvMediaCoordinator.dispatchCommand(MediaCommand.EXIT_PIP_LAYOUT)
+      HaiTvMediaCoordinator.requestWebViewRefresh()
     }
   }
 
-  fun enterPipModeIfSupported(): Boolean {
+  fun enterPipModeIfSupported(fromUserLeave: Boolean = false): Boolean {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
     if (!packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) return false
-    val snapshot = HaiTvMediaCoordinator.snapshot.value
-    if (!snapshot.hasActiveMedia || !snapshot.isPlaying || !snapshot.isVideo) return false
-    HaiTvMediaCoordinator.dispatchCommand(MediaCommand.ENTER_PIP_LAYOUT)
-    val params = buildPipParams(snapshot)
-    val entered = runCatching { enterPictureInPictureMode(params) }.getOrDefault(false)
-    if (!entered) {
-      HaiTvMediaCoordinator.dispatchCommand(MediaCommand.EXIT_PIP_LAYOUT)
+    val initialSnapshot = HaiTvMediaCoordinator.snapshot.value
+    if (!initialSnapshot.hasActiveMedia || !initialSnapshot.isPlaying || !initialSnapshot.isVideo) return false
+    if (isInPictureInPictureMode || HaiTvMediaCoordinator.isPipTransitioning.value) return true
+
+    HaiTvMediaCoordinator.preparePipLayoutAndRun(fromUserLeave = fromUserLeave) {
+      if (isFinishing || isDestroyed || isInPictureInPictureMode) {
+        HaiTvMediaCoordinator.setPipTransitioning(false)
+        if (!isInPictureInPictureMode) {
+          HaiTvMediaCoordinator.dispatchCommand(MediaCommand.EXIT_PIP_LAYOUT)
+        }
+        return@preparePipLayoutAndRun
+      }
+      val currentSnapshot = HaiTvMediaCoordinator.snapshot.value
+      if (!currentSnapshot.hasActiveMedia || !currentSnapshot.isPlaying || !currentSnapshot.isVideo) {
+        HaiTvMediaCoordinator.setPipTransitioning(false)
+        HaiTvMediaCoordinator.dispatchCommand(MediaCommand.EXIT_PIP_LAYOUT)
+        return@preparePipLayoutAndRun
+      }
+      val params = buildPipParams(currentSnapshot)
+      val entered = runCatching { enterPictureInPictureMode(params) }.getOrDefault(false)
+      if (!entered) {
+        HaiTvMediaCoordinator.setPipTransitioning(false)
+        HaiTvMediaCoordinator.dispatchCommand(MediaCommand.EXIT_PIP_LAYOUT)
+      }
     }
-    return entered
+    return true
   }
 
   @RequiresApi(Build.VERSION_CODES.O)
@@ -135,14 +182,28 @@ class MainActivity : ComponentActivity() {
         .setAspectRatio(clampedRatio)
         .setActions(HaiTvMediaService.buildPipRemoteActions(this, snapshot.isPlaying))
 
-    val sourceRect = HaiTvMediaCoordinator.videoSourceRect
-    if (sourceRect != null && sourceRect.width() > 0 && sourceRect.height() > 0) {
-      builder.setSourceRectHint(sourceRect)
+    val webRect = HaiTvMediaCoordinator.captureLiveVideoSourceRect()
+    if (webRect != null && webRect.width() > 0 && webRect.height() > 0) {
+      val containerW = webRect.width().toFloat()
+      val containerH = webRect.height().toFloat()
+      val targetAspect = clampedRatio.toFloat().coerceIn(0.42f, 2.38f)
+      val hintRect =
+        if (containerW / containerH > targetAspect) {
+          val fittedW = (containerH * targetAspect).toInt().coerceAtLeast(1)
+          val left = webRect.left + ((webRect.width() - fittedW) / 2)
+          android.graphics.Rect(left, webRect.top, left + fittedW, webRect.bottom)
+        } else {
+          val fittedH = (containerW / targetAspect).toInt().coerceAtLeast(1)
+          val top = webRect.top + ((webRect.height() - fittedH) / 2)
+          android.graphics.Rect(webRect.left, top, webRect.right, top + fittedH)
+        }
+      builder.setSourceRectHint(hintRect)
     }
 
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-      builder.setAutoEnterEnabled(snapshot.hasActiveMedia && snapshot.isPlaying && snapshot.isVideo)
-      builder.setSeamlessResizeEnabled(true)
+      // Disable seamless resize & auto-enter for WebView PiP to prevent FrameEvents buffer stalls/black screens
+      builder.setAutoEnterEnabled(false)
+      builder.setSeamlessResizeEnabled(false)
     }
     return builder.build()
   }

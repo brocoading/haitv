@@ -136,6 +136,7 @@ fun HaiTvWebView(
   val currentUrlHolder = remember(homeUrl) { arrayOf(homeUrl) }
   var webViewRecoveryKey by remember { mutableIntStateOf(0) }
   var recoveryAttempts by remember { mutableIntStateOf(0) }
+  var clearCacheOnNextInit by remember { mutableIntStateOf(0) }
 
   key(webViewRecoveryKey) {
     val webView =
@@ -169,8 +170,14 @@ fun HaiTvWebView(
           allowContentAccess = true
         }
 
+        setLayerType(View.LAYER_TYPE_HARDWARE, null)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+          settings.safeBrowsingEnabled = true
           setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+        }
+        if (clearCacheOnNextInit > 0) {
+          clearCacheOnNextInit = 0
+          clearCache(false)
         }
 
         val mediaBridge =
@@ -224,6 +231,7 @@ fun HaiTvWebView(
               if (url != null) {
                 if (url.startsWith("http://") || url.startsWith("https://")) {
                   currentUrlHolder[0] = url
+                  recoveryAttempts = 0
                 }
                 onPageFinished(url, view?.canGoBack() == true)
               }
@@ -232,10 +240,10 @@ fun HaiTvWebView(
 
             override fun onPageFinished(view: WebView?, url: String?) {
               super.onPageFinished(view, url)
-              recoveryAttempts = 0
               if (url != null) {
                 if (url.startsWith("http://") || url.startsWith("https://")) {
                   currentUrlHolder[0] = url
+                  recoveryAttempts = 0
                 }
                 onPageFinished(url, view?.canGoBack() == true)
               }
@@ -281,9 +289,16 @@ fun HaiTvWebView(
               currentUrlHolder[0] = urlToRestore
               HaiTvMediaCoordinator.clearMedia(context.applicationContext)
               onHideFullscreenView()
-              if (recoveryAttempts < 3) {
-                recoveryAttempts++
-                webViewRecoveryKey++
+              val didCrash = detail?.didCrash() ?: true
+              if (!didCrash || recoveryAttempts < 3) {
+                if (didCrash) {
+                  recoveryAttempts++
+                  clearCacheOnNextInit = 1
+                }
+                android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(
+                  { webViewRecoveryKey++ },
+                  150L,
+                )
               } else {
                 onMainFrameError(
                   ERROR_UNKNOWN,
@@ -375,21 +390,10 @@ fun HaiTvWebView(
   LaunchedEffect(webView) {
     HaiTvMediaCoordinator.snapshot.collect { snap ->
       webView.keepAliveInBackground = snap.hasActiveMedia && snap.isPlaying
-      if (
-        snap.hasActiveMedia &&
-        snap.isVideo &&
-        snap.isPlaying &&
-        snap.videoRectRightNorm > snap.videoRectLeftNorm &&
-        snap.videoRectBottomNorm > snap.videoRectTopNorm
-      ) {
+      if (snap.hasActiveMedia && snap.isVideo && snap.isPlaying) {
         val webRect = android.graphics.Rect()
         if (webView.getGlobalVisibleRect(webRect) && webRect.width() > 0 && webRect.height() > 0) {
-          val left = (webRect.left + webRect.width() * snap.videoRectLeftNorm).toInt()
-          val top = (webRect.top + webRect.height() * snap.videoRectTopNorm).toInt()
-          val right = (webRect.left + webRect.width() * snap.videoRectRightNorm).toInt()
-          val bottom = (webRect.top + webRect.height() * snap.videoRectBottomNorm).toInt()
-          HaiTvMediaCoordinator.videoSourceRect =
-            if (right > left && bottom > top) android.graphics.Rect(left, top, right, bottom) else null
+          HaiTvMediaCoordinator.videoSourceRect = webRect
         } else {
           HaiTvMediaCoordinator.videoSourceRect = null
         }
@@ -401,6 +405,87 @@ fun HaiTvWebView(
 
   DisposableEffect(lifecycleOwner, webView) {
     controller.webView = webView
+    HaiTvMediaCoordinator.registerWebViewRectProvider {
+      if (webView.isBeingDestroyed || !webView.isAttachedToWindow) {
+        null
+      } else {
+        android.graphics.Rect().takeIf { rect ->
+          webView.getGlobalVisibleRect(rect) && rect.width() > 0 && rect.height() > 0
+        }
+      }
+    }
+    HaiTvMediaCoordinator.registerWebViewRefreshAction {
+      webView.post {
+        if (!webView.isBeingDestroyed && webView.isAttachedToWindow) {
+          webView.requestLayout()
+          webView.invalidate()
+        }
+      }
+    }
+    HaiTvMediaCoordinator.registerWebViewTrimMemoryAction { level ->
+      @Suppress("DEPRECATION")
+      val shouldTrim =
+        level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
+          level == android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN
+      val mediaBusy =
+        HaiTvMediaCoordinator.snapshot.value.hasActiveMedia ||
+          HaiTvMediaCoordinator.isInPipMode.value ||
+          HaiTvMediaCoordinator.isPipTransitioning.value
+      if (shouldTrim && !mediaBusy) {
+        webView.post {
+          if (!webView.isBeingDestroyed) {
+            webView.clearCache(false)
+          }
+        }
+      }
+    }
+    var activePipToken: String? = null
+    var activePipFinish: Runnable? = null
+    var pipTokenSeq = 0L
+
+    HaiTvMediaCoordinator.registerPipFrameCommitListener { committedToken ->
+      val finish = activePipFinish
+      val expected = activePipToken
+      if (finish != null && expected != null && committedToken == expected) {
+        activePipToken = null
+        activePipFinish = null
+        webView.post(finish)
+      }
+    }
+
+    HaiTvMediaCoordinator.registerPrePipPreparer { fromUserLeave, onReady ->
+      if (webView.isBeingDestroyed || !webView.isAttachedToWindow) {
+        onReady()
+      } else if (fromUserLeave) {
+        webView.evaluateJavascript(
+          "window.__haitvControl && window.__haitvControl.enterPipLayout();",
+          null,
+        )
+        onReady()
+      } else {
+        val token = (++pipTokenSeq).toString()
+        val invoked = java.util.concurrent.atomic.AtomicBoolean(false)
+        val finishOnce = Runnable {
+          if (invoked.compareAndSet(false, true)) {
+            if (activePipToken == token) {
+              activePipToken = null
+              activePipFinish = null
+            }
+            onReady()
+          }
+        }
+        activePipToken = token
+        activePipFinish = finishOnce
+        val script =
+          "(function(){if(window.__haitvControl&&window.__haitvControl.enterPipLayoutAndCommit){window.__haitvControl.enterPipLayoutAndCommit('$token');return true;}return false;})();"
+        webView.evaluateJavascript(script) { result ->
+          if (result == "false") {
+            finishOnce.run()
+          }
+        }
+        webView.postDelayed(finishOnce, 140L)
+      }
+    }
     val observer = LifecycleEventObserver { _, event ->
       if (webView.isBeingDestroyed) return@LifecycleEventObserver
       when (event) {
@@ -416,13 +501,15 @@ fun HaiTvWebView(
         }
         Lifecycle.Event.ON_PAUSE -> {
           val mediaActive = HaiTvMediaCoordinator.snapshot.value.hasActiveMedia
-          val inPip = HaiTvMediaCoordinator.isInPipMode.value
-          webView.evaluateJavascript(
-            HaiTvMediaBridge.buildCommandScript(
-              com.example.media.MediaCommandEvent(com.example.media.MediaCommand.APP_BACKGROUND),
-            ),
-            null,
-          )
+          val inPip = HaiTvMediaCoordinator.isInPipMode.value || HaiTvMediaCoordinator.isPipTransitioning.value
+          if (!inPip) {
+            webView.evaluateJavascript(
+              HaiTvMediaBridge.buildCommandScript(
+                com.example.media.MediaCommandEvent(com.example.media.MediaCommand.APP_BACKGROUND),
+              ),
+              null,
+            )
+          }
           if (!mediaActive && !inPip) {
             webView.onPause()
           } else {
@@ -440,6 +527,13 @@ fun HaiTvWebView(
       fileChooserCallbackHolder[0]?.onReceiveValue(null)
       fileChooserCallbackHolder[0] = null
       webView.isBeingDestroyed = true
+      activePipToken = null
+      activePipFinish = null
+      HaiTvMediaCoordinator.registerPipFrameCommitListener(null)
+      HaiTvMediaCoordinator.registerPrePipPreparer(null)
+      HaiTvMediaCoordinator.registerWebViewRectProvider(null)
+      HaiTvMediaCoordinator.registerWebViewRefreshAction(null)
+      HaiTvMediaCoordinator.registerWebViewTrimMemoryAction(null)
       controller.webView = null
       HaiTvMediaCoordinator.clearMedia(context.applicationContext)
       webView.stopLoading()
