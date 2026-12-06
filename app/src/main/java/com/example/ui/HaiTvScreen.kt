@@ -1,10 +1,17 @@
 package com.example.ui
 
+import android.Manifest
 import android.app.Activity
+import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
+import android.os.Build
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
@@ -20,6 +27,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
@@ -36,20 +44,25 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.FullscreenExit
 import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -66,12 +79,14 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.R
+import com.example.media.HaiTvMediaCoordinator
 import com.example.ui.theme.CoralPrimary
 import com.example.ui.theme.ElectricViolet
 import com.example.ui.theme.MidnightBg
@@ -79,28 +94,65 @@ import com.example.ui.theme.MidnightBg
 @Composable
 fun HaiTvScreen(
   viewModel: HaiTvViewModel = viewModel(),
+  onEnterPip: () -> Unit = {},
 ) {
   val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+  val mediaSnapshot by HaiTvMediaCoordinator.snapshot.collectAsStateWithLifecycle()
+  val isInPipMode by HaiTvMediaCoordinator.isInPipMode.collectAsStateWithLifecycle()
   val webController = remember { HaiTvWebController() }
   var fullscreenView by remember { mutableStateOf<View?>(null) }
   val context = LocalContext.current
 
+  var hasPromptedNotificationPermission by rememberSaveable { mutableStateOf(false) }
+  val notificationPermissionLauncher =
+    rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { _ -> }
+
+  LaunchedEffect(mediaSnapshot.hasActiveMedia, mediaSnapshot.isPlaying) {
+    if (
+      Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+      mediaSnapshot.hasActiveMedia &&
+      mediaSnapshot.isPlaying &&
+      !hasPromptedNotificationPermission
+    ) {
+      val granted =
+        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
+          PackageManager.PERMISSION_GRANTED
+      hasPromptedNotificationPermission = true
+      if (!granted) {
+        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+      }
+    }
+  }
+
   DisposableEffect(fullscreenView) {
-    val window = (context as? Activity)?.window
-    if (window != null) {
+    val activity = context as? Activity
+    val window = activity?.window
+    if (activity != null && window != null) {
       val controller = WindowCompat.getInsetsController(window, window.decorView)
       if (fullscreenView != null) {
         controller.systemBarsBehavior =
           WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         controller.hide(WindowInsetsCompat.Type.systemBars())
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+          window.attributes =
+            window.attributes.apply {
+              layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
+        if (mediaSnapshot.videoWidth >= mediaSnapshot.videoHeight) {
+          activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        }
       } else {
         controller.show(WindowInsetsCompat.Type.systemBars())
+        activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
       }
     }
     onDispose {
-      if (window != null && fullscreenView != null) {
+      if (activity != null && window != null && fullscreenView != null) {
         WindowCompat.getInsetsController(window, window.decorView)
           .show(WindowInsetsCompat.Type.systemBars())
+        activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
       }
     }
   }
@@ -120,11 +172,15 @@ fun HaiTvScreen(
       Modifier.fillMaxSize()
         .background(MaterialTheme.colorScheme.background),
   ) {
-    Box(
-      modifier =
+    val contentModifier =
+      if (isInPipMode) {
         Modifier.fillMaxSize()
-          .windowInsetsPadding(WindowInsets.safeDrawing.union(WindowInsets.ime)),
-    ) {
+      } else {
+        Modifier.fillMaxSize()
+          .windowInsetsPadding(WindowInsets.safeDrawing.union(WindowInsets.ime))
+      }
+
+    Box(modifier = contentModifier) {
       HaiTvWebView(
         homeUrl = uiState.homeUrl,
         controller = webController,
@@ -145,7 +201,11 @@ fun HaiTvScreen(
       )
 
       AnimatedVisibility(
-        visible = uiState.isPageLoading && !uiState.isInitialSplashVisible && uiState.loadState !is WebLoadState.Error,
+        visible =
+          !isInPipMode &&
+            uiState.isPageLoading &&
+            !uiState.isInitialSplashVisible &&
+            uiState.loadState !is WebLoadState.Error,
         enter = fadeIn(tween(150)),
         exit = fadeOut(tween(250)),
         modifier = Modifier.align(Alignment.TopCenter),
@@ -154,7 +214,22 @@ fun HaiTvScreen(
       }
 
       AnimatedVisibility(
-        visible = uiState.loadState is WebLoadState.Error,
+        visible =
+          !isInPipMode &&
+            fullscreenView == null &&
+            !uiState.isInitialSplashVisible &&
+            uiState.loadState !is WebLoadState.Error &&
+            mediaSnapshot.hasActiveMedia &&
+            mediaSnapshot.isVideo,
+        enter = fadeIn(tween(180)),
+        exit = fadeOut(tween(180)),
+        modifier = Modifier.align(Alignment.TopEnd).padding(top = 12.dp, end = 12.dp),
+      ) {
+        PipQuickActionPill(onEnterPip = onEnterPip)
+      }
+
+      AnimatedVisibility(
+        visible = !isInPipMode && uiState.loadState is WebLoadState.Error,
         enter = fadeIn(tween(220)),
         exit = fadeOut(tween(180)),
       ) {
@@ -173,7 +248,7 @@ fun HaiTvScreen(
       }
 
       AnimatedVisibility(
-        visible = uiState.isInitialSplashVisible,
+        visible = !isInPipMode && uiState.isInitialSplashVisible,
         enter = fadeIn(tween(120)),
         exit = fadeOut(tween(280)),
       ) {
@@ -182,10 +257,93 @@ fun HaiTvScreen(
     }
 
     if (fullscreenView != null) {
-      FullscreenVideoContainer(
-        customView = fullscreenView!!,
-        modifier = Modifier.fillMaxSize().background(Color.Black).testTag("fullscreen_video_container"),
+      Box(
+        modifier =
+          Modifier.fillMaxSize()
+            .background(Color.Black)
+            .testTag("fullscreen_video_container"),
+      ) {
+        FullscreenVideoContainer(
+          customView = fullscreenView!!,
+          modifier = Modifier.fillMaxSize(),
+        )
+
+        if (!isInPipMode) {
+          FullscreenOverlayControls(
+            onEnterPip = onEnterPip,
+            onExitFullscreen = {
+              webController.exitFullscreen()
+              fullscreenView = null
+              viewModel.onFullscreenChanged(false)
+            },
+            modifier =
+              Modifier.align(Alignment.TopEnd)
+                .windowInsetsPadding(WindowInsets.safeDrawing)
+                .padding(top = 10.dp, end = 12.dp),
+          )
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun PipQuickActionPill(onEnterPip: () -> Unit) {
+  Surface(
+    shape = CircleShape,
+    color = MidnightBg.copy(alpha = 0.78f),
+    tonalElevation = 4.dp,
+    shadowElevation = 6.dp,
+  ) {
+    IconButton(
+      onClick = onEnterPip,
+      modifier = Modifier.size(48.dp).testTag("enter_pip_button"),
+    ) {
+      Icon(
+        imageVector = Icons.Rounded.PictureInPictureAlt,
+        contentDescription = stringResource(id = R.string.pip_enter_cd),
+        tint = Color.White,
+        modifier = Modifier.size(22.dp),
       )
+    }
+  }
+}
+
+@Composable
+private fun FullscreenOverlayControls(
+  onEnterPip: () -> Unit,
+  onExitFullscreen: () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  Surface(
+    shape = CircleShape,
+    color = Color.Black.copy(alpha = 0.58f),
+    tonalElevation = 4.dp,
+    modifier = modifier,
+  ) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+      IconButton(
+        onClick = onEnterPip,
+        modifier = Modifier.size(48.dp).testTag("fullscreen_pip_button"),
+      ) {
+        Icon(
+          imageVector = Icons.Rounded.PictureInPictureAlt,
+          contentDescription = stringResource(id = R.string.pip_enter_cd),
+          tint = Color.White,
+          modifier = Modifier.size(22.dp),
+        )
+      }
+      IconButton(
+        onClick = onExitFullscreen,
+        modifier = Modifier.size(48.dp).testTag("exit_fullscreen_button"),
+      ) {
+        Icon(
+          imageVector = Icons.Rounded.FullscreenExit,
+          contentDescription = stringResource(id = R.string.fullscreen_exit_cd),
+          tint = Color.White,
+          modifier = Modifier.size(22.dp),
+        )
+      }
     }
   }
 }

@@ -1,5 +1,8 @@
 package com.example
 
+import com.example.media.HaiTvMediaBridge
+import com.example.media.MediaCommand
+import com.example.media.MediaCommandEvent
 import com.example.ui.HaiTvUiState
 import com.example.ui.HaiTvViewModel
 import com.example.ui.WebLoadState
@@ -26,5 +29,16 @@ class HaiTvViewModelTest {
     viewModel.prepareRetry()
     assertEquals(WebLoadState.Loaded, viewModel.uiState.value.loadState)
     assertTrue(viewModel.uiState.value.isPageLoading)
+  }
+
+  @Test
+  fun `media bridge generates valid javascript commands for pip and media controls`() {
+    assertTrue(HaiTvMediaBridge.buildCommandScript(MediaCommandEvent(MediaCommand.PLAY)).contains(".play()"))
+    assertTrue(HaiTvMediaBridge.buildCommandScript(MediaCommandEvent(MediaCommand.PAUSE)).contains(".pause()"))
+    assertTrue(HaiTvMediaBridge.buildCommandScript(MediaCommandEvent(MediaCommand.REWIND)).contains("seekBy(-10)"))
+    assertTrue(HaiTvMediaBridge.buildCommandScript(MediaCommandEvent(MediaCommand.FAST_FORWARD)).contains("seekBy(10)"))
+    assertTrue(HaiTvMediaBridge.buildCommandScript(MediaCommandEvent(MediaCommand.SEEK_TO, 42000L)).contains("seekTo(42000)"))
+    assertTrue(HaiTvMediaBridge.buildCommandScript(MediaCommandEvent(MediaCommand.ENTER_PIP_LAYOUT)).contains("enterPipLayout()"))
+    assertTrue(HaiTvMediaBridge.buildCommandScript(MediaCommandEvent(MediaCommand.EXIT_PIP_LAYOUT)).contains("exitPipLayout()"))
   }
 }

@@ -10,4 +10,16 @@
     <string name="reload_cd">Reload page</string>
     <string name="brand_logo_cd">HaiTV Logo</string>
     <string name="error_code_prefix">Error:</string>
+
+    <string name="media_channel_name">Media Playback</string>
+    <string name="media_channel_description">Controls for active HaiTV video and audio streaming</string>
+    <string name="media_action_play">Play</string>
+    <string name="media_action_pause">Pause</string>
+    <string name="media_action_rewind">Rewind 10 seconds</string>
+    <string name="media_action_forward">Forward 10 seconds</string>
+    <string name="media_action_stop">Stop playback</string>
+    <string name="pip_enter_cd">Enter Picture-in-Picture</string>
+    <string name="fullscreen_exit_cd">Exit Fullscreen</string>
+    <string name="default_media_title">HaiTV</string>
+    <string name="default_media_subtitle">Now Streaming</string>
 </resources>

@@ -1,6 +1,7 @@
 package com.example.ui
 
 import android.annotation.SuppressLint
+import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
@@ -18,6 +19,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -25,9 +27,24 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.example.R
+import com.example.media.HaiTvMediaBridge
+import com.example.media.HaiTvMediaCoordinator
+
+class BackgroundPlayableWebView(context: Context) : WebView(context) {
+  @Volatile var keepAliveInBackground: Boolean = false
+
+  override fun onWindowVisibilityChanged(visibility: Int) {
+    if (keepAliveInBackground && visibility != View.VISIBLE) {
+      super.onWindowVisibilityChanged(View.VISIBLE)
+    } else {
+      super.onWindowVisibilityChanged(visibility)
+    }
+  }
+}
 
 class HaiTvWebController {
-  internal var webView: WebView? = null
+  internal var webView: BackgroundPlayableWebView? = null
   private var customViewCallback: WebChromeClient.CustomViewCallback? = null
 
   fun goBack() {
@@ -80,7 +97,7 @@ fun HaiTvWebView(
   val webView =
     remember(context) {
       WebView.setWebContentsDebuggingEnabled(false)
-      WebView(context).apply {
+      BackgroundPlayableWebView(context).apply {
         layoutParams =
           ViewGroup.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
@@ -94,6 +111,7 @@ fun HaiTvWebView(
         settings.apply {
           javaScriptEnabled = true
           domStorageEnabled = true
+          @Suppress("DEPRECATION")
           databaseEnabled = true
           mediaPlaybackRequiresUserGesture = false
           useWideViewPort = true
@@ -108,6 +126,14 @@ fun HaiTvWebView(
           allowFileAccess = false
           allowContentAccess = true
         }
+
+        val mediaBridge =
+          HaiTvMediaBridge(
+            appContext = context.applicationContext,
+            defaultTitle = context.getString(R.string.default_media_title),
+            defaultSubtitle = context.getString(R.string.default_media_subtitle),
+          )
+        addJavascriptInterface(mediaBridge, HaiTvMediaBridge.BRIDGE_NAME)
 
         val cookieManager = CookieManager.getInstance()
         cookieManager.setAcceptCookie(true)
@@ -142,6 +168,7 @@ fun HaiTvWebView(
                 onPageStarted(url)
               }
               onNavigationStateChanged(view?.canGoBack() == true)
+              view?.evaluateJavascript(HaiTvMediaBridge.MEDIA_OBSERVER_JS, null)
             }
 
             override fun onPageCommitVisible(view: WebView?, url: String?) {
@@ -149,6 +176,7 @@ fun HaiTvWebView(
               if (url != null) {
                 onPageFinished(url, view?.canGoBack() == true)
               }
+              view?.evaluateJavascript(HaiTvMediaBridge.MEDIA_OBSERVER_JS, null)
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
@@ -156,7 +184,18 @@ fun HaiTvWebView(
               if (url != null) {
                 onPageFinished(url, view?.canGoBack() == true)
               }
+              view?.evaluateJavascript(HaiTvMediaBridge.MEDIA_OBSERVER_JS, null)
               CookieManager.getInstance().flush()
+            }
+
+            override fun doUpdateVisitedHistory(
+              view: WebView?,
+              url: String?,
+              isReload: Boolean,
+            ) {
+              super.doUpdateVisitedHistory(view, url, isReload)
+              onNavigationStateChanged(view?.canGoBack() == true)
+              view?.evaluateJavascript(HaiTvMediaBridge.MEDIA_OBSERVER_JS, null)
             }
 
             override fun onReceivedError(
@@ -216,12 +255,33 @@ fun HaiTvWebView(
       }
     }
 
+  LaunchedEffect(webView) {
+    HaiTvMediaCoordinator.commands.collect { event ->
+      webView.evaluateJavascript(HaiTvMediaBridge.buildCommandScript(event), null)
+    }
+  }
+
+  LaunchedEffect(webView) {
+    HaiTvMediaCoordinator.snapshot.collect { snap ->
+      webView.keepAliveInBackground = snap.hasActiveMedia && snap.isPlaying
+    }
+  }
+
   DisposableEffect(lifecycleOwner, webView) {
     controller.webView = webView
     val observer = LifecycleEventObserver { _, event ->
       when (event) {
-        Lifecycle.Event.ON_RESUME -> webView.onResume()
-        Lifecycle.Event.ON_PAUSE -> webView.onPause()
+        Lifecycle.Event.ON_RESUME -> {
+          webView.onResume()
+          webView.resumeTimers()
+        }
+        Lifecycle.Event.ON_PAUSE -> {
+          val mediaActive = HaiTvMediaCoordinator.snapshot.value.hasActiveMedia
+          val inPip = HaiTvMediaCoordinator.isInPipMode.value
+          if (!mediaActive && !inPip) {
+            webView.onPause()
+          }
+        }
         else -> Unit
       }
     }
@@ -229,6 +289,7 @@ fun HaiTvWebView(
     onDispose {
       lifecycleOwner.lifecycle.removeObserver(observer)
       controller.webView = null
+      HaiTvMediaCoordinator.clearMedia(context.applicationContext)
       webView.stopLoading()
       webView.destroy()
     }
