@@ -14,8 +14,6 @@ import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.drawable.Icon
-import android.media.AudioAttributes
-import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.MediaMetadata
 import android.media.session.MediaSession
@@ -42,10 +40,7 @@ class HaiTvMediaService : Service() {
 
   private lateinit var mediaSession: MediaSession
   private lateinit var notificationManager: NotificationManager
-  private lateinit var audioManager: AudioManager
   private var wakeLock: PowerManager.WakeLock? = null
-  private var audioFocusRequest: AudioFocusRequest? = null
-  private var hasAudioFocus = false
   private var isForegroundActive = false
 
   private var cachedArtworkUrl: String = ""
@@ -63,23 +58,9 @@ class HaiTvMediaService : Service() {
     }
   private var noisyReceiverRegistered = false
 
-  private val audioFocusListener =
-    AudioManager.OnAudioFocusChangeListener { focusChange ->
-      when (focusChange) {
-        AudioManager.AUDIOFOCUS_LOSS,
-        AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
-        -> {
-          hasAudioFocus = false
-          HaiTvMediaCoordinator.dispatchCommand(MediaCommand.PAUSE)
-        }
-        AudioManager.AUDIOFOCUS_GAIN -> hasAudioFocus = true
-      }
-    }
-
   override fun onCreate() {
     super.onCreate()
     notificationManager = getSystemService(NotificationManager::class.java)
-    audioManager = getSystemService(AudioManager::class.java)
     fallbackArtworkBitmap = BitmapFactory.decodeResource(resources, R.drawable.ic_haitv_logo)
 
     createNotificationChannelIfNeeded()
@@ -94,7 +75,6 @@ class HaiTvMediaService : Service() {
         setCallback(
           object : MediaSession.Callback() {
             override fun onPlay() {
-              requestAudioFocusIfNeeded()
               HaiTvMediaCoordinator.dispatchCommand(MediaCommand.PLAY)
             }
 
@@ -143,17 +123,10 @@ class HaiTvMediaService : Service() {
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
     when (intent?.action) {
-      ACTION_PLAY -> {
-        requestAudioFocusIfNeeded()
-        HaiTvMediaCoordinator.dispatchCommand(MediaCommand.PLAY)
-      }
+      ACTION_PLAY -> HaiTvMediaCoordinator.dispatchCommand(MediaCommand.PLAY)
       ACTION_PAUSE -> HaiTvMediaCoordinator.dispatchCommand(MediaCommand.PAUSE)
-      ACTION_TOGGLE_PLAY_PAUSE -> {
-        if (!HaiTvMediaCoordinator.snapshot.value.isPlaying) {
-          requestAudioFocusIfNeeded()
-        }
+      ACTION_TOGGLE_PLAY_PAUSE ->
         HaiTvMediaCoordinator.dispatchCommand(MediaCommand.TOGGLE_PLAY_PAUSE)
-      }
       ACTION_REWIND -> HaiTvMediaCoordinator.dispatchCommand(MediaCommand.REWIND)
       ACTION_FAST_FORWARD -> HaiTvMediaCoordinator.dispatchCommand(MediaCommand.FAST_FORWARD)
       ACTION_STOP -> {
@@ -181,8 +154,8 @@ class HaiTvMediaService : Service() {
 
   override fun onDestroy() {
     super.onDestroy()
+    HaiTvMediaCoordinator.markServiceStopped()
     unregisterNoisyReceiver()
-    abandonAudioFocus()
     releaseWakeLock()
     mediaSession.isActive = false
     mediaSession.release()
@@ -191,7 +164,6 @@ class HaiTvMediaService : Service() {
 
   private fun syncSessionAndNotification(snapshot: MediaPlaybackSnapshot) {
     if (snapshot.isPlaying) {
-      requestAudioFocusIfNeeded()
       registerNoisyReceiver()
       acquireWakeLock()
     } else {
@@ -209,12 +181,18 @@ class HaiTvMediaService : Service() {
     val artwork = cachedArtworkBitmap ?: fallbackArtworkBitmap
     val metadataBuilder =
       MediaMetadata.Builder()
-        .putString(MediaMetadata.METADATA_KEY_TITLE, snapshot.title.ifBlank { getString(R.string.default_media_title) })
+        .putString(
+          MediaMetadata.METADATA_KEY_TITLE,
+          snapshot.title.ifBlank { getString(R.string.default_media_title) },
+        )
         .putString(
           MediaMetadata.METADATA_KEY_ARTIST,
           snapshot.subtitle.ifBlank { getString(R.string.default_media_subtitle) },
         )
-        .putString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE, snapshot.title.ifBlank { getString(R.string.default_media_title) })
+        .putString(
+          MediaMetadata.METADATA_KEY_DISPLAY_TITLE,
+          snapshot.title.ifBlank { getString(R.string.default_media_title) },
+        )
         .putString(
           MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE,
           snapshot.subtitle.ifBlank { getString(R.string.default_media_subtitle) },
@@ -267,15 +245,16 @@ class HaiTvMediaService : Service() {
       }
     ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, type)
     isForegroundActive = true
+    HaiTvMediaCoordinator.markServiceRunning()
   }
 
   private fun stopMediaSessionAndService() {
     unregisterNoisyReceiver()
-    abandonAudioFocus()
     releaseWakeLock()
     mediaSession.isActive = false
     ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
     isForegroundActive = false
+    HaiTvMediaCoordinator.markServiceStopped()
     stopSelf()
   }
 
@@ -406,45 +385,6 @@ class HaiTvMediaService : Service() {
           }
         }
       }
-  }
-
-  private fun requestAudioFocusIfNeeded() {
-    if (hasAudioFocus) return
-    val result =
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-        val attrs =
-          AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_MEDIA)
-            .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
-            .build()
-        val req =
-          AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-            .setAudioAttributes(attrs)
-            .setAcceptsDelayedFocusGain(true)
-            .setOnAudioFocusChangeListener(audioFocusListener)
-            .build()
-        audioFocusRequest = req
-        audioManager.requestAudioFocus(req)
-      } else {
-        @Suppress("DEPRECATION")
-        audioManager.requestAudioFocus(
-          audioFocusListener,
-          AudioManager.STREAM_MUSIC,
-          AudioManager.AUDIOFOCUS_GAIN,
-        )
-      }
-    hasAudioFocus = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
-  }
-
-  private fun abandonAudioFocus() {
-    if (!hasAudioFocus) return
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-      audioFocusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
-    } else {
-      @Suppress("DEPRECATION")
-      audioManager.abandonAudioFocus(audioFocusListener)
-    }
-    hasAudioFocus = false
   }
 
   private fun registerNoisyReceiver() {

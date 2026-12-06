@@ -20,17 +20,27 @@ object HaiTvMediaCoordinator {
   private val _isInPipMode = MutableStateFlow(false)
   val isInPipMode: StateFlow<Boolean> = _isInPipMode.asStateFlow()
 
+  @Volatile private var isServiceRunning = false
+
+  fun markServiceRunning() {
+    isServiceRunning = true
+  }
+
+  fun markServiceStopped() {
+    isServiceRunning = false
+  }
+
   fun updateSnapshot(appContext: Context, next: MediaPlaybackSnapshot) {
     val previous = _snapshot.value
     _snapshot.value = next
 
-    if (next.hasActiveMedia && (next.isPlaying || previous.hasActiveMedia)) {
+    if (next.hasActiveMedia && next.isPlaying && !isServiceRunning) {
       val intent =
         Intent(appContext, HaiTvMediaService::class.java).apply {
           action = HaiTvMediaService.ACTION_SYNC_STATE
         }
       runCatching { ContextCompat.startForegroundService(appContext, intent) }
-    } else if (!next.hasActiveMedia && previous.hasActiveMedia) {
+    } else if (!next.hasActiveMedia && previous.hasActiveMedia && isServiceRunning) {
       val intent =
         Intent(appContext, HaiTvMediaService::class.java).apply {
           action = HaiTvMediaService.ACTION_STOP
@@ -49,10 +59,12 @@ object HaiTvMediaCoordinator {
 
   fun clearMedia(appContext: Context) {
     _snapshot.value = MediaPlaybackSnapshot()
-    val intent =
-      Intent(appContext, HaiTvMediaService::class.java).apply {
-        action = HaiTvMediaService.ACTION_STOP
-      }
-    runCatching { appContext.startService(intent) }
+    if (isServiceRunning) {
+      val intent =
+        Intent(appContext, HaiTvMediaService::class.java).apply {
+          action = HaiTvMediaService.ACTION_STOP
+        }
+      runCatching { appContext.startService(intent) }
+    }
   }
 }

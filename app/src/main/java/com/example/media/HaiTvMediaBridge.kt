@@ -155,7 +155,7 @@ class HaiTvMediaBridge(
           lastTimeEmit = now;
 
           var isVideo = media.tagName && media.tagName.toLowerCase() === 'video';
-          var isPlaying = !media.paused && !media.ended && media.readyState >= 2;
+          var isPlaying = !media.paused && !media.ended;
           var meta = resolveMetadata(media);
           var posMs = (isFinite(media.currentTime) ? media.currentTime : 0) * 1000;
           var durMs = (isFinite(media.duration) && media.duration > 0) ? media.duration * 1000 : 0;

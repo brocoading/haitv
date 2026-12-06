@@ -107,11 +107,10 @@ fun HaiTvScreen(
   val notificationPermissionLauncher =
     rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { _ -> }
 
-  LaunchedEffect(mediaSnapshot.hasActiveMedia, mediaSnapshot.isPlaying) {
+  LaunchedEffect(uiState.isInitialSplashVisible) {
     if (
       Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-      mediaSnapshot.hasActiveMedia &&
-      mediaSnapshot.isPlaying &&
+      !uiState.isInitialSplashVisible &&
       !hasPromptedNotificationPermission
     ) {
       val granted =
