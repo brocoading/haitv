@@ -99,8 +99,13 @@ class MainActivity : ComponentActivity() {
     if (!packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) return false
     val snapshot = HaiTvMediaCoordinator.snapshot.value
     if (!snapshot.hasActiveMedia || !snapshot.isPlaying || !snapshot.isVideo) return false
+    HaiTvMediaCoordinator.dispatchCommand(MediaCommand.ENTER_PIP_LAYOUT)
     val params = buildPipParams(snapshot)
-    return runCatching { enterPictureInPictureMode(params) }.getOrDefault(false)
+    val entered = runCatching { enterPictureInPictureMode(params) }.getOrDefault(false)
+    if (!entered) {
+      HaiTvMediaCoordinator.dispatchCommand(MediaCommand.EXIT_PIP_LAYOUT)
+    }
+    return entered
   }
 
   @RequiresApi(Build.VERSION_CODES.O)

@@ -170,7 +170,7 @@ fun HaiTvScreen(
   Box(
     modifier =
       Modifier.fillMaxSize()
-        .background(MaterialTheme.colorScheme.background),
+        .background(if (isInPipMode) Color.Black else MaterialTheme.colorScheme.background),
   ) {
     val contentModifier =
       if (isInPipMode) {

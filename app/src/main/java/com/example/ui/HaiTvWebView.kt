@@ -7,10 +7,12 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.net.Uri
+import android.os.Build
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.PermissionRequest
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
@@ -23,7 +25,11 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
@@ -37,8 +43,10 @@ import com.example.media.HaiTvMediaCoordinator
 
 class BackgroundPlayableWebView(context: Context) : WebView(context) {
   @Volatile var keepAliveInBackground: Boolean = false
+  @Volatile var isBeingDestroyed: Boolean = false
 
   private fun shouldKeepAlive(): Boolean {
+    if (isBeingDestroyed || !isAttachedToWindow) return false
     val snap = HaiTvMediaCoordinator.snapshot.value
     return keepAliveInBackground || (snap.hasActiveMedia && snap.isPlaying)
   }
@@ -65,15 +73,15 @@ class HaiTvWebController {
   private var customViewCallback: WebChromeClient.CustomViewCallback? = null
 
   fun goBack() {
-    webView?.let { if (it.canGoBack()) it.goBack() }
+    webView?.takeUnless { it.isBeingDestroyed }?.let { if (it.canGoBack()) it.goBack() }
   }
 
   fun reload() {
-    webView?.reload()
+    webView?.takeUnless { it.isBeingDestroyed }?.reload()
   }
 
   fun loadHome(homeUrl: String) {
-    webView?.loadUrl(homeUrl)
+    webView?.takeUnless { it.isBeingDestroyed }?.loadUrl(homeUrl)
   }
 
   internal fun attachCustomViewCallback(callback: WebChromeClient.CustomViewCallback?) {
@@ -125,10 +133,14 @@ fun HaiTvWebView(
       }
     }
 
-  val webView =
-    remember(context) {
-      WebView.setWebContentsDebuggingEnabled(false)
-      BackgroundPlayableWebView(context).apply {
+  val currentUrlHolder = remember(homeUrl) { arrayOf(homeUrl) }
+  var webViewRecoveryKey by remember { mutableIntStateOf(0) }
+  var recoveryAttempts by remember { mutableIntStateOf(0) }
+
+  key(webViewRecoveryKey) {
+    val webView =
+      remember(context, webViewRecoveryKey) {
+        BackgroundPlayableWebView(context).apply {
         layoutParams =
           ViewGroup.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
@@ -142,20 +154,23 @@ fun HaiTvWebView(
         settings.apply {
           javaScriptEnabled = true
           domStorageEnabled = true
-          @Suppress("DEPRECATION")
-          databaseEnabled = true
           mediaPlaybackRequiresUserGesture = false
           useWideViewPort = true
-          loadWithOverviewMode = true
+          loadWithOverviewMode = false
+          textZoom = 100
           cacheMode = WebSettings.LOAD_DEFAULT
           mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
           setSupportZoom(false)
           builtInZoomControls = false
           displayZoomControls = false
-          javaScriptCanOpenWindowsAutomatically = true
+          javaScriptCanOpenWindowsAutomatically = false
           setSupportMultipleWindows(false)
           allowFileAccess = false
           allowContentAccess = true
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+          setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
         }
 
         val mediaBridge =
@@ -196,15 +211,20 @@ fun HaiTvWebView(
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
               super.onPageStarted(view, url, favicon)
               if (url != null) {
+                if (url.startsWith("http://") || url.startsWith("https://")) {
+                  currentUrlHolder[0] = url
+                }
                 onPageStarted(url)
               }
               onNavigationStateChanged(view?.canGoBack() == true)
-              view?.evaluateJavascript(HaiTvMediaBridge.MEDIA_OBSERVER_JS, null)
             }
 
             override fun onPageCommitVisible(view: WebView?, url: String?) {
               super.onPageCommitVisible(view, url)
               if (url != null) {
+                if (url.startsWith("http://") || url.startsWith("https://")) {
+                  currentUrlHolder[0] = url
+                }
                 onPageFinished(url, view?.canGoBack() == true)
               }
               view?.evaluateJavascript(HaiTvMediaBridge.MEDIA_OBSERVER_JS, null)
@@ -212,7 +232,11 @@ fun HaiTvWebView(
 
             override fun onPageFinished(view: WebView?, url: String?) {
               super.onPageFinished(view, url)
+              recoveryAttempts = 0
               if (url != null) {
+                if (url.startsWith("http://") || url.startsWith("https://")) {
+                  currentUrlHolder[0] = url
+                }
                 onPageFinished(url, view?.canGoBack() == true)
               }
               view?.evaluateJavascript(HaiTvMediaBridge.MEDIA_OBSERVER_JS, null)
@@ -225,6 +249,9 @@ fun HaiTvWebView(
               isReload: Boolean,
             ) {
               super.doUpdateVisitedHistory(view, url, isReload)
+              if (url != null && (url.startsWith("http://") || url.startsWith("https://"))) {
+                currentUrlHolder[0] = url
+              }
               onNavigationStateChanged(view?.canGoBack() == true)
               view?.evaluateJavascript(HaiTvMediaBridge.MEDIA_OBSERVER_JS, null)
             }
@@ -240,6 +267,30 @@ fun HaiTvWebView(
                 val desc = error?.description?.toString().orEmpty()
                 onMainFrameError(code, desc)
               }
+            }
+
+            override fun onRenderProcessGone(
+              view: WebView?,
+              detail: RenderProcessGoneDetail?,
+            ): Boolean {
+              (view as? BackgroundPlayableWebView)?.isBeingDestroyed = true
+              controller.webView = null
+              val urlToRestore =
+                view?.url?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
+                  ?: currentUrlHolder[0]
+              currentUrlHolder[0] = urlToRestore
+              HaiTvMediaCoordinator.clearMedia(context.applicationContext)
+              onHideFullscreenView()
+              if (recoveryAttempts < 3) {
+                recoveryAttempts++
+                webViewRecoveryKey++
+              } else {
+                onMainFrameError(
+                  ERROR_UNKNOWN,
+                  "Renderer process terminated unexpectedly.",
+                )
+              }
+              return true
             }
           }
 
@@ -309,13 +360,15 @@ fun HaiTvWebView(
             }
           }
 
-        loadUrl(homeUrl)
+        loadUrl(currentUrlHolder[0])
       }
     }
 
   LaunchedEffect(webView) {
     HaiTvMediaCoordinator.commands.collect { event ->
-      webView.evaluateJavascript(HaiTvMediaBridge.buildCommandScript(event), null)
+      if (!webView.isBeingDestroyed) {
+        webView.evaluateJavascript(HaiTvMediaBridge.buildCommandScript(event), null)
+      }
     }
   }
 
@@ -349,6 +402,7 @@ fun HaiTvWebView(
   DisposableEffect(lifecycleOwner, webView) {
     controller.webView = webView
     val observer = LifecycleEventObserver { _, event ->
+      if (webView.isBeingDestroyed) return@LifecycleEventObserver
       when (event) {
         Lifecycle.Event.ON_RESUME -> {
           webView.onResume()
@@ -385,12 +439,18 @@ fun HaiTvWebView(
       pendingPermissionRequestHolder[0] = null
       fileChooserCallbackHolder[0]?.onReceiveValue(null)
       fileChooserCallbackHolder[0] = null
+      webView.isBeingDestroyed = true
       controller.webView = null
       HaiTvMediaCoordinator.clearMedia(context.applicationContext)
       webView.stopLoading()
+      webView.removeJavascriptInterface(HaiTvMediaBridge.BRIDGE_NAME)
+      webView.webChromeClient = null
+      (webView.parent as? ViewGroup)?.removeView(webView)
+      webView.removeAllViews()
       webView.destroy()
     }
   }
 
   AndroidView(factory = { webView }, modifier = modifier)
+  }
 }
