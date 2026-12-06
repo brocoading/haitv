@@ -69,6 +69,10 @@ class HaiTvMediaBridge(
           "window.__haitvControl && window.__haitvControl.enterPipLayout();"
         MediaCommand.EXIT_PIP_LAYOUT ->
           "window.__haitvControl && window.__haitvControl.exitPipLayout();"
+        MediaCommand.APP_BACKGROUND ->
+          "window.__haitvControl && window.__haitvControl.setAppBackground(true);"
+        MediaCommand.APP_FOREGROUND ->
+          "window.__haitvControl && window.__haitvControl.setAppBackground(false);"
       }
 
     val MEDIA_OBSERVER_JS: String =
@@ -84,6 +88,18 @@ class HaiTvMediaBridge(
         var lastTimeEmit = 0;
         var pipStyleEl = null;
         var pipWrappedMedia = null;
+        var appInBackground = false;
+        var userWantedPlaying = false;
+        var explicitPause = false;
+        var lastUserInputAt = 0;
+        var bgResumeTimer = null;
+
+        // Track genuine user taps/keys inside foreground UI
+        ['pointerdown', 'touchstart', 'mousedown', 'keydown'].forEach(function(evt) {
+          document.addEventListener(evt, function() {
+            lastUserInputAt = Date.now();
+          }, true);
+        });
 
         // Keep background media streaming by preventing page visibility auto-pause
         try {
@@ -91,12 +107,12 @@ class HaiTvMediaBridge(
           Object.defineProperty(document, 'visibilityState', { configurable: true, get: function() { return 'visible'; } });
           var origDocAddEvent = document.addEventListener.bind(document);
           document.addEventListener = function(type, listener, options) {
-            if (type === 'visibilitychange' || type === 'webkitvisibilitychange') return;
+            if (type === 'visibilitychange' || type === 'webkitvisibilitychange' || type === 'pagehide' || type === 'freeze') return;
             return origDocAddEvent(type, listener, options);
           };
           var origWinAddEvent = window.addEventListener.bind(window);
           window.addEventListener = function(type, listener, options) {
-            if (type === 'visibilitychange' || type === 'webkitvisibilitychange') return;
+            if (type === 'visibilitychange' || type === 'webkitvisibilitychange' || type === 'pagehide' || type === 'freeze') return;
             return origWinAddEvent(type, listener, options);
           };
         } catch (e) {}
@@ -109,7 +125,7 @@ class HaiTvMediaBridge(
               return activeMedia;
             }
           }
-          if (activeMedia && document.contains(activeMedia) && (activeMedia.readyState > 0 || activeMedia.currentSrc)) {
+          if (activeMedia && document.contains(activeMedia)) {
             return activeMedia;
           }
           for (var j = 0; j < list.length; j++) {
@@ -117,6 +133,10 @@ class HaiTvMediaBridge(
               activeMedia = list[j];
               return activeMedia;
             }
+          }
+          if (list.length > 0) {
+            activeMedia = list[0];
+            return activeMedia;
           }
           return null;
         }
@@ -140,6 +160,24 @@ class HaiTvMediaBridge(
             artwork = media.poster;
           }
           return { title: title, subtitle: subtitle, artwork: artwork };
+        }
+
+        function scheduleBackgroundResume(media) {
+          if (!media || !userWantedPlaying || explicitPause) return;
+          if (bgResumeTimer) clearTimeout(bgResumeTimer);
+          var attemptResume = function() {
+            if (!userWantedPlaying || explicitPause) return;
+            var target = pickActiveMedia() || media;
+            if (target && target.paused && !target.ended && target.play) {
+              var p = target.play();
+              if (p && p.catch) p.catch(function(){});
+            }
+          };
+          attemptResume();
+          bgResumeTimer = setTimeout(function() {
+            attemptResume();
+            setTimeout(attemptResume, 300);
+          }, 120);
         }
 
         function reportState(force) {
@@ -179,9 +217,51 @@ class HaiTvMediaBridge(
 
         window.__haitvReportState = function() { reportState(true); };
 
-        var events = ['play', 'playing', 'pause', 'ended', 'loadedmetadata', 'durationchange', 'seeked', 'emptied'];
-        for (var k = 0; k < events.length; k++) {
-          document.addEventListener(events[k], function(e) {
+        document.addEventListener('play', function(e) {
+          if (e && e.target && (e.target.tagName === 'VIDEO' || e.target.tagName === 'AUDIO')) {
+            activeMedia = e.target;
+            userWantedPlaying = true;
+            explicitPause = false;
+            reportState(true);
+          }
+        }, true);
+
+        document.addEventListener('playing', function(e) {
+          if (e && e.target && (e.target.tagName === 'VIDEO' || e.target.tagName === 'AUDIO')) {
+            activeMedia = e.target;
+            userWantedPlaying = true;
+            explicitPause = false;
+            reportState(true);
+          }
+        }, true);
+
+        document.addEventListener('pause', function(e) {
+          if (e && e.target && (e.target.tagName === 'VIDEO' || e.target.tagName === 'AUDIO')) {
+            var target = e.target;
+            var recentForegroundTap = !appInBackground && (Date.now() - lastUserInputAt) < 1200;
+            if (appInBackground && userWantedPlaying && !explicitPause && !target.ended) {
+              // Chromium WebView paused the stream due to background/lockscreen surface change; recover immediately
+              scheduleBackgroundResume(target);
+              return;
+            }
+            if (explicitPause || recentForegroundTap || !appInBackground) {
+              userWantedPlaying = false;
+            }
+            reportState(true);
+          }
+        }, true);
+
+        document.addEventListener('ended', function(e) {
+          if (e && e.target && (e.target.tagName === 'VIDEO' || e.target.tagName === 'AUDIO')) {
+            userWantedPlaying = false;
+            explicitPause = false;
+            reportState(true);
+          }
+        }, true);
+
+        var otherEvents = ['loadedmetadata', 'durationchange', 'seeked'];
+        for (var k = 0; k < otherEvents.length; k++) {
+          document.addEventListener(otherEvents[k], function(e) {
             if (e && e.target && (e.target.tagName === 'VIDEO' || e.target.tagName === 'AUDIO')) {
               activeMedia = e.target;
               reportState(true);
@@ -210,6 +290,8 @@ class HaiTvMediaBridge(
 
         window.__haitvControl = {
           play: function() {
+            explicitPause = false;
+            userWantedPlaying = true;
             var m = pickActiveMedia();
             if (m && m.play) {
               var p = m.play();
@@ -218,6 +300,12 @@ class HaiTvMediaBridge(
             reportState(true);
           },
           pause: function() {
+            explicitPause = true;
+            userWantedPlaying = false;
+            if (bgResumeTimer) {
+              clearTimeout(bgResumeTimer);
+              bgResumeTimer = null;
+            }
             var m = pickActiveMedia();
             if (m && m.pause) m.pause();
             reportState(true);
@@ -246,11 +334,26 @@ class HaiTvMediaBridge(
             reportState(true);
           },
           stop: function() {
+            explicitPause = true;
+            userWantedPlaying = false;
+            if (bgResumeTimer) {
+              clearTimeout(bgResumeTimer);
+              bgResumeTimer = null;
+            }
             var list = document.querySelectorAll('video, audio');
             for (var i = 0; i < list.length; i++) {
               try { list[i].pause(); } catch (e) {}
             }
             reportState(true);
+          },
+          setAppBackground: function(inBg) {
+            appInBackground = !!inBg;
+            var m = pickActiveMedia();
+            if (appInBackground && userWantedPlaying && !explicitPause && m && m.paused && !m.ended) {
+              scheduleBackgroundResume(m);
+            } else if (!appInBackground && userWantedPlaying && !explicitPause && m && m.paused && !m.ended) {
+              scheduleBackgroundResume(m);
+            }
           },
           enterPipLayout: function() {
             var m = pickActiveMedia();

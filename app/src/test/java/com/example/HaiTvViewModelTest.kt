@@ -40,5 +40,7 @@ class HaiTvViewModelTest {
     assertTrue(HaiTvMediaBridge.buildCommandScript(MediaCommandEvent(MediaCommand.SEEK_TO, 42000L)).contains("seekTo(42000)"))
     assertTrue(HaiTvMediaBridge.buildCommandScript(MediaCommandEvent(MediaCommand.ENTER_PIP_LAYOUT)).contains("enterPipLayout()"))
     assertTrue(HaiTvMediaBridge.buildCommandScript(MediaCommandEvent(MediaCommand.EXIT_PIP_LAYOUT)).contains("exitPipLayout()"))
+    assertTrue(HaiTvMediaBridge.buildCommandScript(MediaCommandEvent(MediaCommand.APP_BACKGROUND)).contains("setAppBackground(true)"))
+    assertTrue(HaiTvMediaBridge.buildCommandScript(MediaCommandEvent(MediaCommand.APP_FOREGROUND)).contains("setAppBackground(false)"))
   }
 }

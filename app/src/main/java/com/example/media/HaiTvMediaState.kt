@@ -24,6 +24,8 @@ enum class MediaCommand {
   STOP,
   ENTER_PIP_LAYOUT,
   EXIT_PIP_LAYOUT,
+  APP_BACKGROUND,
+  APP_FOREGROUND,
 }
 
 data class MediaCommandEvent(

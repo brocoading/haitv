@@ -34,11 +34,24 @@ import com.example.media.HaiTvMediaCoordinator
 class BackgroundPlayableWebView(context: Context) : WebView(context) {
   @Volatile var keepAliveInBackground: Boolean = false
 
+  private fun shouldKeepAlive(): Boolean {
+    val snap = HaiTvMediaCoordinator.snapshot.value
+    return keepAliveInBackground || (snap.hasActiveMedia && snap.isPlaying)
+  }
+
   override fun onWindowVisibilityChanged(visibility: Int) {
-    if (keepAliveInBackground && visibility != View.VISIBLE) {
+    if (shouldKeepAlive() && visibility != View.VISIBLE) {
       super.onWindowVisibilityChanged(View.VISIBLE)
     } else {
       super.onWindowVisibilityChanged(visibility)
+    }
+  }
+
+  override fun onVisibilityAggregated(isVisible: Boolean) {
+    if (shouldKeepAlive() && !isVisible) {
+      super.onVisibilityAggregated(true)
+    } else {
+      super.onVisibilityAggregated(isVisible)
     }
   }
 }
@@ -274,12 +287,26 @@ fun HaiTvWebView(
         Lifecycle.Event.ON_RESUME -> {
           webView.onResume()
           webView.resumeTimers()
+          webView.evaluateJavascript(
+            HaiTvMediaBridge.buildCommandScript(
+              com.example.media.MediaCommandEvent(com.example.media.MediaCommand.APP_FOREGROUND),
+            ),
+            null,
+          )
         }
         Lifecycle.Event.ON_PAUSE -> {
           val mediaActive = HaiTvMediaCoordinator.snapshot.value.hasActiveMedia
           val inPip = HaiTvMediaCoordinator.isInPipMode.value
+          webView.evaluateJavascript(
+            HaiTvMediaBridge.buildCommandScript(
+              com.example.media.MediaCommandEvent(com.example.media.MediaCommand.APP_BACKGROUND),
+            ),
+            null,
+          )
           if (!mediaActive && !inPip) {
             webView.onPause()
+          } else {
+            webView.resumeTimers()
           }
         }
         else -> Unit
