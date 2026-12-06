@@ -1,13 +1,16 @@
 package com.example.ui
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.net.Uri
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.PermissionRequest
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
@@ -24,6 +27,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -105,6 +109,20 @@ fun HaiTvWebView(
       val callback = fileChooserCallbackHolder[0]
       fileChooserCallbackHolder[0] = null
       callback?.onReceiveValue(uris.toTypedArray())
+    }
+
+  val pendingPermissionRequestHolder = remember { arrayOfNulls<PermissionRequest>(1) }
+  val micPermissionLauncher =
+    rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { isGranted ->
+      val pending = pendingPermissionRequestHolder[0]
+      pendingPermissionRequestHolder[0] = null
+      if (pending != null) {
+        if (isGranted) {
+          pending.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
+        } else {
+          pending.deny()
+        }
+      }
     }
 
   val webView =
@@ -261,6 +279,33 @@ fun HaiTvWebView(
                   fileChooserCallbackHolder[0] = null
                 }
               return true
+            }
+
+            override fun onPermissionRequest(request: PermissionRequest?) {
+              if (request == null) return
+              val wantsAudio =
+                request.resources?.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE) == true
+              val isHttpsOrigin = request.origin?.scheme.equals("https", ignoreCase = true)
+              if (!wantsAudio || !isHttpsOrigin) {
+                request.deny()
+                return
+              }
+              val hasMicPermission =
+                ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+                  PackageManager.PERMISSION_GRANTED
+              if (hasMicPermission) {
+                request.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
+              } else {
+                pendingPermissionRequestHolder[0]?.deny()
+                pendingPermissionRequestHolder[0] = request
+                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+              }
+            }
+
+            override fun onPermissionRequestCanceled(request: PermissionRequest?) {
+              if (pendingPermissionRequestHolder[0] == request) {
+                pendingPermissionRequestHolder[0] = null
+              }
             }
           }
 
