@@ -114,4 +114,22 @@ class HaiTvViewModel : ViewModel() {
       )
     }
   }
+
+  fun dismissSplash() {
+    _uiState.update { state ->
+      if (!state.isInitialSplashVisible) {
+        state
+      } else {
+        state.copy(
+          isInitialSplashVisible = false,
+          loadState =
+            if (state.loadState is WebLoadState.InitialLoading) {
+              WebLoadState.Loaded
+            } else {
+              state.loadState
+            },
+        )
+      }
+    }
+  }
 }

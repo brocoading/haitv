@@ -116,21 +116,23 @@ class HaiTvMediaBridge(
               var baseStyle = document.createElement('style');
               baseStyle.id = '__haitv_web_video_css__';
               baseStyle.textContent =
-                'html, body { touch-action: pan-x pan-y !important; -ms-touch-action: pan-x pan-y !important; } ' +
-                'video { width: 100% !important; height: 100% !important; object-fit: contain !important; }';
+                'html, body { touch-action: pan-x pan-y !important; -ms-touch-action: pan-x pan-y !important; overscroll-behavior-y: contain; } ' +
+                'video { object-fit: contain !important; max-width: 100%; } ' +
+                'video:fullscreen, video:-webkit-full-screen, :fullscreen video, :-webkit-full-screen video { width: 100% !important; height: 100% !important; object-fit: contain !important; }';
               head.appendChild(baseStyle);
             }
-            var desiredViewport = 'width=device-width, initial-scale=1.0, minimum-scale=1.0, maximum-scale=1.0, user-scalable=no';
             var viewportMeta = document.querySelector('meta[name="viewport"]');
             if (!viewportMeta) {
               viewportMeta = document.createElement('meta');
               viewportMeta.setAttribute('name', 'viewport');
-              viewportMeta.setAttribute('content', desiredViewport);
+              viewportMeta.setAttribute('content', 'width=device-width, initial-scale=1.0, viewport-fit=cover');
               head.appendChild(viewportMeta);
             } else {
               var currentContent = viewportMeta.getAttribute('content') || '';
-              if (currentContent.indexOf('user-scalable=no') === -1) {
-                viewportMeta.setAttribute('content', desiredViewport);
+              if (currentContent.indexOf('width=device-width') === -1) {
+                viewportMeta.setAttribute('content', 'width=device-width, initial-scale=1.0, viewport-fit=cover');
+              } else if (currentContent.indexOf('viewport-fit=cover') === -1) {
+                viewportMeta.setAttribute('content', currentContent + ', viewport-fit=cover');
               }
             }
           } catch (e) {}
@@ -139,7 +141,12 @@ class HaiTvMediaBridge(
         ensureWebCssAndViewport();
 
         var activeMedia = null;
+        var hadActiveMediaReported = false;
         var lastTimeEmit = 0;
+        var lastMetaScrapeAt = 0;
+        var cachedMetaMedia = null;
+        var cachedMetaDocTitle = '';
+        var cachedMetaResult = { title: '', subtitle: '', artwork: '' };
         var pipStyleEl = null;
         var pipWrappedVideo = null;
         var pipVideoElement = null;
@@ -159,7 +166,7 @@ class HaiTvMediaBridge(
         var bgWatchdogTimer = null;
 
         // Track genuine user taps/keys inside foreground UI
-        ['pointerdown', 'touchstart', 'mousedown', 'keydown'].forEach(function(evt) {
+        ['pointerdown', 'touchstart', 'mousedown', 'click', 'keydown'].forEach(function(evt) {
           document.addEventListener(evt, function() {
             lastUserInputAt = Date.now();
           }, true);
@@ -377,15 +384,20 @@ class HaiTvMediaBridge(
           return '';
         }
 
-        function resolveMetadata(media) {
+        function resolveMetadata(media, forceScrape) {
           var docTitle = cleanText(document.title || '');
+          var now = Date.now();
+          var hasSessionMeta = false;
           var title = '';
           var subtitle = '';
           var artwork = '';
           try {
             var ms = navigator.mediaSession && navigator.mediaSession.metadata;
             if (ms) {
-              if (ms.title) title = cleanText(ms.title);
+              if (ms.title) {
+                title = cleanText(ms.title);
+                hasSessionMeta = !!title;
+              }
               if (ms.artist) subtitle = cleanText(ms.artist);
               else if (ms.album) subtitle = cleanText(ms.album);
               if (ms.artwork && ms.artwork.length > 0) {
@@ -399,6 +411,17 @@ class HaiTvMediaBridge(
               }
             }
           } catch (e) {}
+
+          if (
+            !forceScrape &&
+            !hasSessionMeta &&
+            cachedMetaMedia === media &&
+            cachedMetaDocTitle === docTitle &&
+            cachedMetaResult.title &&
+            (now - lastMetaScrapeAt) < 3500
+          ) {
+            return cachedMetaResult;
+          }
 
           if (!title && media) {
             title = cleanText(media.getAttribute('title') || media.getAttribute('aria-label'));
@@ -495,7 +518,11 @@ class HaiTvMediaBridge(
             }
           }
 
-          return { title: title || '', subtitle: subtitle || '', artwork: artwork || '' };
+          cachedMetaMedia = media;
+          cachedMetaDocTitle = docTitle;
+          lastMetaScrapeAt = now;
+          cachedMetaResult = { title: title || '', subtitle: subtitle || '', artwork: artwork || '' };
+          return cachedMetaResult;
         }
 
         function stopBgWatchdog() {
@@ -553,9 +580,11 @@ class HaiTvMediaBridge(
           ensurePipAllowedOnVideos();
           var media = pickActiveMedia();
           if (!media) {
-            bridge.onMediaStateUpdate(false, false, false, !!document.fullscreenElement, '', '', '', 0, 0, 16, 9, 0, 0, 0, 0);
+            hadActiveMediaReported = false;
+            bridge.onMediaStateUpdate(false, false, false, !!hasDocumentFullscreen(), '', '', '', 0, 0, 16, 9, 0, 0, 0, 0);
             return;
           }
+          hadActiveMediaReported = true;
 
           var isVideoTag = media.tagName && media.tagName.toLowerCase() === 'video';
           var hasVideoFrames = isVideoTag && media.videoWidth > 0 && media.videoHeight > 0;
@@ -566,18 +595,18 @@ class HaiTvMediaBridge(
           var inPipGraceWindow = pipEnteredAt > 0 && ((Date.now() - pipEnteredAt) < 1800);
           var isVideo = !!hasVideoFrames || (isVideoTag && isPipLayoutActive);
           var isPlaying = (!media.paused && !media.ended) || (inPipGraceWindow && userWantedPlaying && !explicitPause && !media.ended);
-          var meta = resolveMetadata(media);
+          var meta = resolveMetadata(media, !!force);
           var posMs = (isFinite(media.currentTime) ? media.currentTime : 0) * 1000;
           var durMs = (isFinite(media.duration) && media.duration > 0) ? media.duration * 1000 : 0;
           var vw = hasVideoFrames ? media.videoWidth : (lastVideoWidth > 0 ? lastVideoWidth : 16);
           var vh = hasVideoFrames ? media.videoHeight : (lastVideoHeight > 0 ? lastVideoHeight : 9);
 
-          if (force && hasVideoFrames && !isPipLayoutActive && media.getBoundingClientRect) {
+          if (hasVideoFrames && !isPipLayoutActive && media.getBoundingClientRect) {
             try {
               var vr = media.getBoundingClientRect();
               var iw = window.innerWidth || 0;
               var ih = window.innerHeight || 0;
-              if (vr && iw > 0 && ih > 0 && vr.width > 16 && vr.height > 16) {
+              if (vr && iw > 0 && ih > 0 && vr.width > 16 && vr.height > 16 && vr.right > 0 && vr.bottom > 0 && vr.left < iw && vr.top < ih) {
                 lastRectLeft = Math.max(0, Math.min(1, vr.left / iw));
                 lastRectTop = Math.max(0, Math.min(1, vr.top / ih));
                 lastRectRight = Math.max(lastRectLeft, Math.min(1, vr.right / iw));
@@ -637,12 +666,12 @@ class HaiTvMediaBridge(
           if (e && e.target && (e.target.tagName === 'VIDEO' || e.target.tagName === 'AUDIO')) {
             var target = e.target;
             var inPipGraceWindow = pipEnteredAt > 0 && ((Date.now() - pipEnteredAt) < 1800);
-            var recentForegroundTap = !appInBackground && !inPipGraceWindow && (Date.now() - lastUserInputAt) < 1200;
+            var recentForegroundTap = !appInBackground && !inPipGraceWindow && (Date.now() - lastUserInputAt) < 2000;
             if ((appInBackground || inPipGraceWindow) && userWantedPlaying && !explicitPause && !target.ended) {
               scheduleBackgroundResume(target);
               return;
             }
-            if (explicitPause || recentForegroundTap || !appInBackground) {
+            if (explicitPause || recentForegroundTap) {
               userWantedPlaying = false;
               stopBgWatchdog();
             }
@@ -714,8 +743,14 @@ class HaiTvMediaBridge(
               }
               if ((activeMedia && document.contains(activeMedia)) || document.querySelector('video, audio')) {
                 reportState(false);
+              } else if (hadActiveMediaReported) {
+                activeMedia = null;
+                userWantedPlaying = false;
+                explicitPause = false;
+                stopBgWatchdog();
+                reportState(true);
               }
-            }, 180);
+            }, 200);
           });
           if (document.documentElement) {
             obs.observe(document.documentElement, { childList: true, subtree: true });

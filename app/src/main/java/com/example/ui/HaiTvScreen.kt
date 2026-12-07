@@ -25,6 +25,7 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -63,6 +64,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -80,12 +82,14 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
@@ -112,6 +116,9 @@ fun HaiTvScreen(
   val webController = remember { HaiTvWebController() }
   var fullscreenView by remember { mutableStateOf<View?>(null) }
   val context = LocalContext.current
+  val configuration = LocalConfiguration.current
+  val isCompactHandset = configuration.smallestScreenWidthDp < 600
+  var isSlowSplashTimeoutReached by rememberSaveable { mutableStateOf(false) }
 
   var hasPromptedNotificationPermission by rememberSaveable { mutableStateOf(false) }
   val notificationPermissionLauncher =
@@ -122,17 +129,23 @@ fun HaiTvScreen(
     }
 
   LaunchedEffect(uiState.isInitialSplashVisible) {
-    if (
-      Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-      !uiState.isInitialSplashVisible &&
-      !hasPromptedNotificationPermission
-    ) {
-      val granted =
-        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
-          PackageManager.PERMISSION_GRANTED
-      hasPromptedNotificationPermission = true
-      if (!granted) {
-        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+    if (uiState.isInitialSplashVisible) {
+      isSlowSplashTimeoutReached = false
+      delay(8500L)
+      isSlowSplashTimeoutReached = true
+    } else {
+      isSlowSplashTimeoutReached = false
+      if (
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+        !hasPromptedNotificationPermission
+      ) {
+        val granted =
+          ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED
+        hasPromptedNotificationPermission = true
+        if (!granted) {
+          notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
       }
     }
   }
@@ -192,9 +205,10 @@ fun HaiTvScreen(
     }
   }
 
-  DisposableEffect(fullscreenView, isInPipMode, isPipTransitioning) {
+  DisposableEffect(fullscreenView, isInPipMode, isPipTransitioning, isCompactHandset) {
     val activity = context as? Activity
     val window = activity?.window
+    val inMultiWindow = activity?.isInMultiWindowMode == true
     if (activity != null && window != null) {
       val controller = WindowCompat.getInsetsController(window, window.decorView)
       if (fullscreenView != null && !isInPipMode && !isPipTransitioning) {
@@ -208,7 +222,7 @@ fun HaiTvScreen(
                 WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
         }
-        if (mediaSnapshot.videoWidth >= mediaSnapshot.videoHeight) {
+        if (isCompactHandset && !inMultiWindow && mediaSnapshot.videoWidth >= mediaSnapshot.videoHeight) {
           activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         }
       } else if (!isInPipMode && !isPipTransitioning) {
@@ -329,11 +343,19 @@ fun HaiTvScreen(
         enter = fadeIn(tween(120)),
         exit = if (isFullscreenForPip) ExitTransition.None else fadeOut(tween(280)),
       ) {
-        HaiTvSplashOverlay(progress = uiState.progress)
+        HaiTvSplashOverlay(
+          progress = uiState.progress,
+          showSlowLoadActions = isSlowSplashTimeoutReached,
+          onRetry = {
+            viewModel.prepareRetry()
+            webController.reload()
+          },
+          onContinue = viewModel::dismissSplash,
+        )
       }
     }
 
-    fullscreenView?.let { activeCustomView ->
+    fullscreenView?.takeIf { !isFullscreenForPip }?.let { activeCustomView ->
       Box(
         modifier =
           Modifier.fillMaxSize()
@@ -347,25 +369,23 @@ fun HaiTvScreen(
           )
         }
 
-        if (!isFullscreenForPip) {
-          FullscreenOverlayControls(
-            canEnterPip =
-              mediaSnapshot.hasActiveMedia &&
-                mediaSnapshot.isPlaying &&
-                mediaSnapshot.isVideo,
-            onEnterPip = onEnterPip,
-            onExitFullscreen = {
-              if (!webController.exitFullscreen()) {
-                fullscreenView = null
-                viewModel.onFullscreenChanged(false)
-              }
-            },
-            modifier =
-              Modifier.align(Alignment.TopEnd)
-                .windowInsetsPadding(WindowInsets.safeDrawing)
-                .padding(top = 10.dp, end = 12.dp),
-          )
-        }
+        FullscreenOverlayControls(
+          canEnterPip =
+            mediaSnapshot.hasActiveMedia &&
+              mediaSnapshot.isPlaying &&
+              mediaSnapshot.isVideo,
+          onEnterPip = onEnterPip,
+          onExitFullscreen = {
+            if (!webController.exitFullscreen()) {
+              fullscreenView = null
+              viewModel.onFullscreenChanged(false)
+            }
+          },
+          modifier =
+            Modifier.align(Alignment.TopEnd)
+              .windowInsetsPadding(WindowInsets.safeDrawing)
+              .padding(top = 12.dp, end = 12.dp),
+        )
       }
     }
   }
@@ -375,7 +395,8 @@ fun HaiTvScreen(
 private fun PipQuickActionPill(onEnterPip: () -> Unit) {
   Surface(
     shape = CircleShape,
-    color = MidnightBg.copy(alpha = 0.78f),
+    color = MidnightBg.copy(alpha = 0.82f),
+    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.16f)),
     tonalElevation = 4.dp,
     shadowElevation = 6.dp,
   ) {
@@ -402,7 +423,8 @@ private fun FullscreenOverlayControls(
 ) {
   Surface(
     shape = CircleShape,
-    color = Color.Black.copy(alpha = 0.58f),
+    color = Color.Black.copy(alpha = 0.65f),
+    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.18f)),
     tonalElevation = 4.dp,
     modifier = modifier,
   ) {
@@ -461,7 +483,12 @@ private fun SlimGradientProgressBar(progress: Int) {
 }
 
 @Composable
-private fun HaiTvSplashOverlay(progress: Int) {
+private fun HaiTvSplashOverlay(
+  progress: Int,
+  showSlowLoadActions: Boolean,
+  onRetry: () -> Unit,
+  onContinue: () -> Unit,
+) {
   val infiniteTransition = rememberInfiniteTransition(label = "splash_glow")
   val pulseAlpha by
     infiniteTransition.animateFloat(
@@ -500,18 +527,39 @@ private fun HaiTvSplashOverlay(progress: Int) {
         .testTag("splash_overlay"),
     contentAlignment = Alignment.Center,
   ) {
+    val isNarrowCover = maxWidth < 360.dp
     val isCompactHeight = maxHeight < 440.dp
-    val logoSize = if (isCompactHeight) 76.dp else 104.dp
+    val isExpandedWidth = maxWidth >= 600.dp
+    val logoSize =
+      when {
+        isCompactHeight -> 72.dp
+        isNarrowCover -> 84.dp
+        isExpandedWidth -> 116.dp
+        else -> 104.dp
+      }
     val titleGap = if (isCompactHeight) 14.dp else 24.dp
-    val progressGap = if (isCompactHeight) 18.dp else 32.dp
+    val progressGap = if (isCompactHeight) 18.dp else 30.dp
+    val progressWidth =
+      when {
+        isNarrowCover -> 150.dp
+        isExpandedWidth -> 220.dp
+        else -> 180.dp
+      }
+    val titleStyle =
+      if (isNarrowCover || isCompactHeight) {
+        MaterialTheme.typography.headlineMedium
+      } else {
+        MaterialTheme.typography.displayLarge
+      }
 
     Column(
       horizontalAlignment = Alignment.CenterHorizontally,
       verticalArrangement = Arrangement.Center,
       modifier =
         Modifier.fillMaxWidth()
+          .widthIn(max = 520.dp)
           .verticalScroll(rememberScrollState())
-          .padding(horizontal = 24.dp, vertical = 16.dp),
+          .padding(horizontal = if (isNarrowCover) 16.dp else 28.dp, vertical = 16.dp),
     ) {
       Surface(
         shape = RoundedCornerShape(28.dp),
@@ -532,7 +580,7 @@ private fun HaiTvSplashOverlay(progress: Int) {
 
       Text(
         text = stringResource(id = R.string.app_name),
-        style = MaterialTheme.typography.displayLarge,
+        style = titleStyle,
         color = MaterialTheme.colorScheme.onBackground,
       )
 
@@ -556,7 +604,7 @@ private fun HaiTvSplashOverlay(progress: Int) {
 
       Box(
         modifier =
-          Modifier.width(180.dp)
+          Modifier.width(progressWidth)
             .height(5.dp)
             .clip(CircleShape)
             .background(MaterialTheme.colorScheme.surfaceVariant),
@@ -573,10 +621,52 @@ private fun HaiTvSplashOverlay(progress: Int) {
       Spacer(modifier = Modifier.height(12.dp))
 
       Text(
-        text = stringResource(id = R.string.loading_status),
+        text =
+          if (showSlowLoadActions) {
+            stringResource(id = R.string.slow_load_hint)
+          } else {
+            stringResource(id = R.string.loading_status)
+          },
         style = MaterialTheme.typography.labelSmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
       )
+
+      AnimatedVisibility(
+        visible = showSlowLoadActions,
+        enter = fadeIn(tween(240)),
+        exit = fadeOut(tween(150)),
+      ) {
+        Row(
+          horizontalArrangement = Arrangement.spacedBy(12.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          modifier = Modifier.padding(top = 16.dp),
+        ) {
+          OutlinedButton(
+            onClick = onRetry,
+            modifier = Modifier.height(48.dp).testTag("splash_retry_button"),
+          ) {
+            Icon(
+              imageVector = Icons.Rounded.Refresh,
+              contentDescription = null,
+              modifier = Modifier.size(18.dp),
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(
+              text = stringResource(id = R.string.retry_button),
+              style = MaterialTheme.typography.labelLarge,
+            )
+          }
+          TextButton(
+            onClick = onContinue,
+            modifier = Modifier.height(48.dp).testTag("splash_continue_button"),
+          ) {
+            Text(
+              text = stringResource(id = R.string.continue_button),
+              style = MaterialTheme.typography.labelLarge,
+            )
+          }
+        }
+      }
     }
   }
 }
@@ -596,14 +686,22 @@ private fun OfflineErrorOverlay(
         .testTag("offline_error_overlay"),
     contentAlignment = Alignment.Center,
   ) {
-    val useTwoColumn = maxWidth >= 600.dp || (maxWidth > maxHeight && maxHeight < 480.dp)
-    val imageMaxHeight = if (maxHeight < 520.dp) 140.dp else 210.dp
+    val isNarrowCover = maxWidth < 360.dp
+    val useTwoColumn =
+      (maxWidth >= 600.dp && maxHeight >= 360.dp) ||
+        (maxWidth > maxHeight && maxHeight < 480.dp && maxWidth >= 480.dp)
+    val imageMaxHeight =
+      when {
+        maxHeight < 480.dp -> 130.dp
+        isNarrowCover -> 150.dp
+        else -> 220.dp
+      }
 
     if (useTwoColumn) {
       Row(
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(28.dp),
-        modifier = Modifier.fillMaxWidth().widthIn(max = 820.dp),
+        horizontalArrangement = Arrangement.spacedBy(32.dp),
+        modifier = Modifier.fillMaxWidth().widthIn(max = 860.dp),
       ) {
         Image(
           painter = painterResource(id = R.drawable.img_offline_cinema_1796110155032),
@@ -611,7 +709,7 @@ private fun OfflineErrorOverlay(
           contentScale = ContentScale.Crop,
           modifier =
             Modifier.weight(1f)
-              .heightIn(min = 140.dp, max = 240.dp)
+              .heightIn(min = 140.dp, max = 260.dp)
               .clip(MaterialTheme.shapes.large),
         )
         Column(
@@ -631,7 +729,7 @@ private fun OfflineErrorOverlay(
       Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
-        modifier = Modifier.fillMaxWidth().widthIn(max = 460.dp),
+        modifier = Modifier.fillMaxWidth().widthIn(max = 480.dp),
       ) {
         Image(
           painter = painterResource(id = R.drawable.img_offline_cinema_1796110155032),
@@ -639,11 +737,11 @@ private fun OfflineErrorOverlay(
           contentScale = ContentScale.Crop,
           modifier =
             Modifier.fillMaxWidth()
-              .heightIn(min = 120.dp, max = imageMaxHeight)
+              .heightIn(min = 110.dp, max = imageMaxHeight)
               .clip(MaterialTheme.shapes.large),
         )
 
-        Spacer(modifier = Modifier.height(22.dp))
+        Spacer(modifier = Modifier.height(if (isNarrowCover) 16.dp else 22.dp))
 
         OfflineErrorDetails(
           errorDescription = errorDescription,

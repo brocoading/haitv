@@ -81,6 +81,11 @@ class MainActivity : ComponentActivity() {
     }
   }
 
+  override fun onNewIntent(intent: Intent) {
+    super.onNewIntent(intent)
+    setIntent(intent)
+  }
+
   override fun onTrimMemory(level: Int) {
     super.onTrimMemory(level)
     HaiTvMediaCoordinator.trimMemory(level)
@@ -89,6 +94,9 @@ class MainActivity : ComponentActivity() {
   override fun onResume() {
     super.onResume()
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !isInPictureInPictureMode) {
+      if (HaiTvMediaCoordinator.isInPipMode.value) {
+        HaiTvMediaCoordinator.setPipMode(false)
+      }
       if (HaiTvMediaCoordinator.isPipTransitioning.value) {
         HaiTvMediaCoordinator.setPipTransitioning(false)
         HaiTvMediaCoordinator.dispatchCommand(MediaCommand.EXIT_PIP_LAYOUT)
@@ -100,7 +108,13 @@ class MainActivity : ComponentActivity() {
     super.onUserLeaveHint()
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
       val snapshot = HaiTvMediaCoordinator.snapshot.value
-      if (snapshot.hasActiveMedia && snapshot.isPlaying && snapshot.isVideo && !isInPictureInPictureMode) {
+      if (
+        snapshot.hasActiveMedia &&
+          snapshot.isPlaying &&
+          snapshot.isVideo &&
+          !isInPictureInPictureMode &&
+          !isInMultiWindowMode
+      ) {
         enterPipModeIfSupported(fromUserLeave = true)
       }
     }
@@ -120,6 +134,7 @@ class MainActivity : ComponentActivity() {
       }
     } else {
       HaiTvMediaCoordinator.dispatchCommand(MediaCommand.EXIT_PIP_LAYOUT)
+      HaiTvMediaCoordinator.requestWebViewRefresh()
     }
   }
 

@@ -17,6 +17,7 @@ import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -37,9 +38,12 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.lifecycleScope
 import com.example.R
 import com.example.media.HaiTvMediaBridge
 import com.example.media.HaiTvMediaCoordinator
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 
 class BackgroundPlayableWebView(context: Context) : WebView(context) {
   @Volatile var keepAliveInBackground: Boolean = false
@@ -158,6 +162,7 @@ fun HaiTvWebView(
           loadWithOverviewMode = false
           textZoom = 100
           cacheMode = WebSettings.LOAD_DEFAULT
+          offscreenPreRaster = true
           mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
           setSupportZoom(false)
           builtInZoomControls = false
@@ -245,7 +250,6 @@ fun HaiTvWebView(
                 onPageFinished(url, view?.canGoBack() == true)
               }
               view?.evaluateJavascript(HaiTvMediaBridge.MEDIA_OBSERVER_JS, null)
-              CookieManager.getInstance().flush()
             }
 
             override fun doUpdateVisitedHistory(
@@ -271,6 +275,22 @@ fun HaiTvWebView(
                 val code = error?.errorCode ?: ERROR_UNKNOWN
                 val desc = error?.description?.toString().orEmpty()
                 onMainFrameError(code, desc)
+              }
+            }
+
+            override fun onReceivedHttpError(
+              view: WebView?,
+              request: WebResourceRequest?,
+              errorResponse: WebResourceResponse?,
+            ) {
+              super.onReceivedHttpError(view, request, errorResponse)
+              if (request?.isForMainFrame == true) {
+                val status = errorResponse?.statusCode ?: return
+                if (status >= 500) {
+                  val reason = errorResponse.reasonPhrase.orEmpty()
+                  val msg = if (reason.isNotBlank()) "HTTP $status $reason" else "HTTP $status"
+                  onMainFrameError(status, msg)
+                }
               }
             }
 
@@ -436,20 +456,6 @@ fun HaiTvWebView(
         }
       }
     }
-    var activePipToken: String? = null
-    var activePipFinish: Runnable? = null
-    var pipTokenSeq = 0L
-
-    HaiTvMediaCoordinator.registerPipFrameCommitListener { committedToken ->
-      val finish = activePipFinish
-      val expected = activePipToken
-      if (finish != null && expected != null && committedToken == expected) {
-        activePipToken = null
-        activePipFinish = null
-        webView.post(finish)
-      }
-    }
-
     HaiTvMediaCoordinator.registerPrePipPreparer { fromUserLeave, onReady ->
       val hadCustomView = controller.hasCustomView
       if (hadCustomView) {
@@ -485,19 +491,24 @@ fun HaiTvWebView(
     val observer = LifecycleEventObserver { _, event ->
       if (webView.isBeingDestroyed) return@LifecycleEventObserver
       when (event) {
+        Lifecycle.Event.ON_START,
         Lifecycle.Event.ON_RESUME -> {
           webView.onResume()
           webView.resumeTimers()
-          webView.evaluateJavascript(
-            HaiTvMediaBridge.buildCommandScript(
-              com.example.media.MediaCommandEvent(com.example.media.MediaCommand.APP_FOREGROUND),
-            ),
-            null,
-          )
+          if (event == Lifecycle.Event.ON_RESUME) {
+            webView.evaluateJavascript(
+              HaiTvMediaBridge.buildCommandScript(
+                com.example.media.MediaCommandEvent(com.example.media.MediaCommand.APP_FOREGROUND),
+              ),
+              null,
+            )
+          }
         }
         Lifecycle.Event.ON_PAUSE -> {
           val mediaActive = HaiTvMediaCoordinator.snapshot.value.hasActiveMedia
-          val inPip = HaiTvMediaCoordinator.isInPipMode.value || HaiTvMediaCoordinator.isPipTransitioning.value
+          val inPip =
+            HaiTvMediaCoordinator.isInPipMode.value ||
+              HaiTvMediaCoordinator.isPipTransitioning.value
           if (!inPip) {
             webView.evaluateJavascript(
               HaiTvMediaBridge.buildCommandScript(
@@ -512,6 +523,18 @@ fun HaiTvWebView(
             webView.resumeTimers()
           }
         }
+        Lifecycle.Event.ON_STOP -> {
+          val mediaActive = HaiTvMediaCoordinator.snapshot.value.hasActiveMedia
+          val inPip =
+            HaiTvMediaCoordinator.isInPipMode.value ||
+              HaiTvMediaCoordinator.isPipTransitioning.value
+          if (mediaActive || inPip) {
+            webView.resumeTimers()
+          }
+          lifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
+            runCatching { CookieManager.getInstance().flush() }
+          }
+        }
         else -> Unit
       }
     }
@@ -523,8 +546,6 @@ fun HaiTvWebView(
       fileChooserCallbackHolder[0]?.onReceiveValue(null)
       fileChooserCallbackHolder[0] = null
       webView.isBeingDestroyed = true
-      activePipToken = null
-      activePipFinish = null
       HaiTvMediaCoordinator.registerCommandExecutor(null)
       HaiTvMediaCoordinator.registerPipFrameCommitListener(null)
       HaiTvMediaCoordinator.registerPrePipPreparer(null)

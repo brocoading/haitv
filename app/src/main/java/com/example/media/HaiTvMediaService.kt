@@ -23,6 +23,7 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import androidx.annotation.RequiresApi
 import androidx.core.app.ServiceCompat
 import com.example.MainActivity
@@ -31,6 +32,7 @@ import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.ByteBuffer
+import kotlin.math.abs
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -59,6 +61,10 @@ class HaiTvMediaService : Service() {
   private var lastMetaDurationMs: Long = -1L
   private var lastMetaArtwork: Bitmap? = null
   private var lastNotifIsPlaying: Boolean? = null
+  private var lastStateIsPlaying: Boolean? = null
+  private var lastStatePositionMs: Long = -1L
+  private var lastStateUpdateElapsedMs: Long = 0L
+  private var lastStateActions: Long = 0L
 
   private val noisyReceiver =
     object : BroadcastReceiver() {
@@ -73,7 +79,7 @@ class HaiTvMediaService : Service() {
   override fun onCreate() {
     super.onCreate()
     notificationManager = getSystemService(NotificationManager::class.java)
-    fallbackArtworkBitmap = BitmapFactory.decodeResource(resources, R.drawable.ic_haitv_logo)
+    fallbackArtworkBitmap = decodeBoundedFallbackArtwork()
 
     createNotificationChannelIfNeeded()
 
@@ -136,7 +142,8 @@ class HaiTvMediaService : Service() {
   }
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-    when (intent?.action) {
+    val action = intent?.action
+    when (action) {
       ACTION_PLAY -> HaiTvMediaCoordinator.dispatchCommand(MediaCommand.PLAY)
       ACTION_PAUSE -> HaiTvMediaCoordinator.dispatchCommand(MediaCommand.PAUSE)
       ACTION_TOGGLE_PLAY_PAUSE ->
@@ -145,36 +152,24 @@ class HaiTvMediaService : Service() {
       ACTION_FAST_FORWARD -> HaiTvMediaCoordinator.dispatchCommand(MediaCommand.FAST_FORWARD)
       ACTION_REFRESH_NOTIFICATION -> {
         lastNotifIsPlaying = null
-        val current = HaiTvMediaCoordinator.snapshot.value
-        if (current.hasActiveMedia) {
-          pendingStopJob?.cancel()
-          pendingStopJob = null
-          syncSessionAndNotification(current)
-        } else {
-          if (!isForegroundActive) {
-            startForegroundCompat(buildNotification(current))
-          }
-          scheduleDebouncedStop()
-        }
       }
       ACTION_STOP -> {
         HaiTvMediaCoordinator.dispatchCommand(MediaCommand.STOP)
         stopMediaSessionAndService()
         return START_NOT_STICKY
       }
-      else -> {
-        val current = HaiTvMediaCoordinator.snapshot.value
-        if (current.hasActiveMedia) {
-          pendingStopJob?.cancel()
-          pendingStopJob = null
-          syncSessionAndNotification(current)
-        } else {
-          // Ensure startForegroundService contract is honored if started right as media cleared
-          val notification = buildNotification(current)
-          startForegroundCompat(notification)
-          scheduleDebouncedStop()
-        }
+    }
+
+    val current = HaiTvMediaCoordinator.snapshot.value
+    if (current.hasActiveMedia) {
+      pendingStopJob?.cancel()
+      pendingStopJob = null
+      syncSessionAndNotification(current)
+    } else if (!isForegroundActive || action == ACTION_SYNC_STATE || action == ACTION_REFRESH_NOTIFICATION) {
+      if (!isForegroundActive) {
+        startForegroundCompat(buildNotification(current))
       }
+      scheduleDebouncedStop()
     }
     return START_NOT_STICKY
   }
@@ -259,7 +254,7 @@ class HaiTvMediaService : Service() {
       lastMetaArtwork = artwork
     }
 
-    val actions =
+    val baseActions =
       PlaybackState.ACTION_PLAY or
         PlaybackState.ACTION_PAUSE or
         PlaybackState.ACTION_PLAY_PAUSE or
@@ -267,20 +262,51 @@ class HaiTvMediaService : Service() {
         PlaybackState.ACTION_FAST_FORWARD or
         PlaybackState.ACTION_SKIP_TO_PREVIOUS or
         PlaybackState.ACTION_SKIP_TO_NEXT or
-        PlaybackState.ACTION_SEEK_TO or
         PlaybackState.ACTION_STOP
+    val actions =
+      if (snapshot.durationMs > 0L) {
+        baseActions or PlaybackState.ACTION_SEEK_TO
+      } else {
+        baseActions
+      }
 
-    val playbackState =
-      PlaybackState.Builder()
-        .setActions(actions)
-        .setState(
-          if (snapshot.isPlaying) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED,
-          snapshot.currentPositionMs,
-          if (snapshot.isPlaying) 1.0f else 0.0f,
-        )
-        .build()
+    val elapsedNow = SystemClock.elapsedRealtime()
+    val expectedInterpolatedPos =
+      if (lastStateIsPlaying == true && lastStatePositionMs >= 0L) {
+        lastStatePositionMs + (elapsedNow - lastStateUpdateElapsedMs).coerceAtLeast(0L)
+      } else {
+        lastStatePositionMs
+      }
+    val positionDrifted =
+      lastStatePositionMs < 0L ||
+        if (snapshot.isPlaying) {
+          abs(snapshot.currentPositionMs - expectedInterpolatedPos) > 2500L
+        } else {
+          abs(snapshot.currentPositionMs - lastStatePositionMs) > 200L
+        }
+    val stateChanged =
+      lastStateIsPlaying != snapshot.isPlaying ||
+        lastStateActions != actions ||
+        positionDrifted
 
-    mediaSession.setPlaybackState(playbackState)
+    if (stateChanged) {
+      val playbackState =
+        PlaybackState.Builder()
+          .setActions(actions)
+          .setState(
+            if (snapshot.isPlaying) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED,
+            snapshot.currentPositionMs,
+            if (snapshot.isPlaying) 1.0f else 0.0f,
+            elapsedNow,
+          )
+          .build()
+
+      mediaSession.setPlaybackState(playbackState)
+      lastStateIsPlaying = snapshot.isPlaying
+      lastStatePositionMs = snapshot.currentPositionMs
+      lastStateUpdateElapsedMs = elapsedNow
+      lastStateActions = actions
+    }
     mediaSession.isActive = true
 
     val notificationChanged = !isForegroundActive || metadataChanged || lastNotifIsPlaying != snapshot.isPlaying
@@ -290,10 +316,28 @@ class HaiTvMediaService : Service() {
       if (!isForegroundActive) {
         startForegroundCompat(notification)
       } else {
-        notificationManager.notify(NOTIFICATION_ID, notification)
+        runCatching { notificationManager.notify(NOTIFICATION_ID, notification) }
       }
     }
   }
+
+  private fun decodeBoundedFallbackArtwork(): Bitmap? =
+    runCatching {
+      val decoded = BitmapFactory.decodeResource(resources, R.drawable.ic_haitv_logo) ?: return@runCatching null
+      val maxDim = 256
+      if (decoded.width <= maxDim && decoded.height <= maxDim) {
+        decoded
+      } else {
+        val scale = minOf(maxDim.toFloat() / decoded.width, maxDim.toFloat() / decoded.height)
+        val scaledW = (decoded.width * scale).toInt().coerceAtLeast(1)
+        val scaledH = (decoded.height * scale).toInt().coerceAtLeast(1)
+        val scaled = Bitmap.createScaledBitmap(decoded, scaledW, scaledH, true)
+        if (scaled !== decoded) {
+          decoded.recycle()
+        }
+        scaled
+      }
+    }.getOrNull()
 
   private fun startForegroundCompat(notification: Notification) {
     val type =
@@ -317,6 +361,10 @@ class HaiTvMediaService : Service() {
     cachedArtworkUrl = ""
     cachedArtworkBitmap = null
     lastNotifIsPlaying = null
+    lastStateIsPlaying = null
+    lastStatePositionMs = -1L
+    lastStateUpdateElapsedMs = 0L
+    lastStateActions = 0L
     lastMetaTitle = ""
     lastMetaSubtitle = ""
     lastMetaDurationMs = -1L

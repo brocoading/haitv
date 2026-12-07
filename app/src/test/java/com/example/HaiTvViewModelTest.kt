@@ -29,6 +29,12 @@ class HaiTvViewModelTest {
     viewModel.prepareRetry()
     assertEquals(WebLoadState.Loaded, viewModel.uiState.value.loadState)
     assertTrue(viewModel.uiState.value.isPageLoading)
+
+    val slowVm = HaiTvViewModel()
+    assertTrue(slowVm.uiState.value.isInitialSplashVisible)
+    slowVm.dismissSplash()
+    assertFalse(slowVm.uiState.value.isInitialSplashVisible)
+    assertEquals(WebLoadState.Loaded, slowVm.uiState.value.loadState)
   }
 
   @Test
@@ -42,5 +48,13 @@ class HaiTvViewModelTest {
     assertTrue(HaiTvMediaBridge.buildCommandScript(MediaCommandEvent(MediaCommand.EXIT_PIP_LAYOUT)).contains("exitPipLayout()"))
     assertTrue(HaiTvMediaBridge.buildCommandScript(MediaCommandEvent(MediaCommand.APP_BACKGROUND)).contains("setAppBackground(true)"))
     assertTrue(HaiTvMediaBridge.buildCommandScript(MediaCommandEvent(MediaCommand.APP_FOREGROUND)).contains("setAppBackground(false)"))
+  }
+
+  @Test
+  fun `media bridge observer includes detach cleanup and scoped fullscreen video rules`() {
+    val js = HaiTvMediaBridge.MEDIA_OBSERVER_JS
+    assertTrue(js.contains("hadActiveMediaReported"))
+    assertTrue(js.contains("video:fullscreen"))
+    assertTrue(js.contains("resolveMetadata(media, !!force)"))
   }
 }
