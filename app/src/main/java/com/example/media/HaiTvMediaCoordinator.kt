@@ -37,6 +37,7 @@ object HaiTvMediaCoordinator {
   @Volatile private var webViewRefreshAction: (() -> Unit)? = null
   @Volatile private var webViewTrimMemoryAction: ((Int) -> Unit)? = null
   @Volatile private var commandExecutor: ((MediaCommandEvent) -> Unit)? = null
+  @Volatile private var exitFullscreenAction: (() -> Boolean)? = null
 
   fun registerPrePipPreparer(preparer: ((fromUserLeave: Boolean, onReady: () -> Unit) -> Unit)?) {
     prePipPreparer = preparer
@@ -62,6 +63,12 @@ object HaiTvMediaCoordinator {
     commandExecutor = executor
   }
 
+  fun registerExitFullscreenAction(action: (() -> Boolean)?) {
+    exitFullscreenAction = action
+  }
+
+  fun exitFullscreenForPip(): Boolean = exitFullscreenAction?.invoke() == true
+
   fun trimMemory(level: Int) {
     webViewTrimMemoryAction?.invoke(level)
   }
@@ -82,6 +89,7 @@ object HaiTvMediaCoordinator {
     if (preparer != null) {
       preparer(fromUserLeave, onReady)
     } else {
+      exitFullscreenForPip()
       dispatchCommand(MediaCommand.ENTER_PIP_LAYOUT)
       onReady()
     }

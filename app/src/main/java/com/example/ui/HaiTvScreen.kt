@@ -15,6 +15,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -175,12 +176,28 @@ fun HaiTvScreen(
     }
   }
 
-  DisposableEffect(fullscreenView, isInPipMode) {
+  DisposableEffect(webController) {
+    HaiTvMediaCoordinator.registerExitFullscreenAction {
+      val hadFullscreen = fullscreenView != null
+      if (hadFullscreen) {
+        if (!webController.exitFullscreen()) {
+          fullscreenView = null
+          viewModel.onFullscreenChanged(false)
+        }
+      }
+      hadFullscreen
+    }
+    onDispose {
+      HaiTvMediaCoordinator.registerExitFullscreenAction(null)
+    }
+  }
+
+  DisposableEffect(fullscreenView, isInPipMode, isPipTransitioning) {
     val activity = context as? Activity
     val window = activity?.window
     if (activity != null && window != null) {
       val controller = WindowCompat.getInsetsController(window, window.decorView)
-      if (fullscreenView != null && !isInPipMode) {
+      if (fullscreenView != null && !isInPipMode && !isPipTransitioning) {
         controller.systemBarsBehavior =
           WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         controller.hide(WindowInsetsCompat.Type.systemBars())
@@ -194,15 +211,19 @@ fun HaiTvScreen(
         if (mediaSnapshot.videoWidth >= mediaSnapshot.videoHeight) {
           activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         }
-      } else {
-        if (!isInPipMode) {
-          controller.show(WindowInsetsCompat.Type.systemBars())
-        }
+      } else if (!isInPipMode && !isPipTransitioning) {
+        controller.show(WindowInsetsCompat.Type.systemBars())
         activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
       }
     }
     onDispose {
-      if (activity != null && window != null && fullscreenView != null) {
+      if (
+        activity != null &&
+          window != null &&
+          fullscreenView != null &&
+          !HaiTvMediaCoordinator.isInPipMode.value &&
+          !HaiTvMediaCoordinator.isPipTransitioning.value
+      ) {
         WindowCompat.getInsetsController(window, window.decorView)
           .show(WindowInsetsCompat.Type.systemBars())
         activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
@@ -212,9 +233,10 @@ fun HaiTvScreen(
 
   BackHandler(enabled = fullscreenView != null || uiState.canGoBack) {
     if (fullscreenView != null) {
-      webController.exitFullscreen()
-      fullscreenView = null
-      viewModel.onFullscreenChanged(false)
+      if (!webController.exitFullscreen()) {
+        fullscreenView = null
+        viewModel.onFullscreenChanged(false)
+      }
     } else if (uiState.canGoBack) {
       webController.goBack()
     }
@@ -226,12 +248,13 @@ fun HaiTvScreen(
         .background(if (isFullscreenForPip) Color.Black else MaterialTheme.colorScheme.background),
   ) {
     val contentModifier =
-      if (isInPipMode) {
-        Modifier.fillMaxSize()
-      } else {
-        Modifier.fillMaxSize()
-          .windowInsetsPadding(WindowInsets.safeDrawing.union(WindowInsets.ime))
-      }
+      Modifier.fillMaxSize().windowInsetsPadding(
+        if (isFullscreenForPip) {
+          WindowInsets(0, 0, 0, 0)
+        } else {
+          WindowInsets.safeDrawing.union(WindowInsets.ime)
+        },
+      )
 
     Box(modifier = contentModifier) {
       HaiTvWebView(
@@ -260,7 +283,7 @@ fun HaiTvScreen(
             !uiState.isInitialSplashVisible &&
             uiState.loadState !is WebLoadState.Error,
         enter = fadeIn(tween(150)),
-        exit = fadeOut(tween(250)),
+        exit = if (isFullscreenForPip) ExitTransition.None else fadeOut(tween(250)),
         modifier = Modifier.align(Alignment.TopCenter),
       ) {
         SlimGradientProgressBar(progress = uiState.progress)
@@ -276,7 +299,7 @@ fun HaiTvScreen(
             mediaSnapshot.isPlaying &&
             mediaSnapshot.isVideo,
         enter = fadeIn(tween(180)),
-        exit = fadeOut(tween(180)),
+        exit = if (isFullscreenForPip) ExitTransition.None else fadeOut(tween(180)),
         modifier = Modifier.align(Alignment.TopEnd).padding(top = 12.dp, end = 12.dp),
       ) {
         PipQuickActionPill(onEnterPip = onEnterPip)
@@ -285,7 +308,7 @@ fun HaiTvScreen(
       AnimatedVisibility(
         visible = !isFullscreenForPip && uiState.loadState is WebLoadState.Error,
         enter = fadeIn(tween(220)),
-        exit = fadeOut(tween(180)),
+        exit = if (isFullscreenForPip) ExitTransition.None else fadeOut(tween(180)),
       ) {
         val errorState = uiState.loadState as? WebLoadState.Error
         OfflineErrorOverlay(
@@ -304,7 +327,7 @@ fun HaiTvScreen(
       AnimatedVisibility(
         visible = !isFullscreenForPip && uiState.isInitialSplashVisible,
         enter = fadeIn(tween(120)),
-        exit = fadeOut(tween(280)),
+        exit = if (isFullscreenForPip) ExitTransition.None else fadeOut(tween(280)),
       ) {
         HaiTvSplashOverlay(progress = uiState.progress)
       }
@@ -332,9 +355,10 @@ fun HaiTvScreen(
                 mediaSnapshot.isVideo,
             onEnterPip = onEnterPip,
             onExitFullscreen = {
-              webController.exitFullscreen()
-              fullscreenView = null
-              viewModel.onFullscreenChanged(false)
+              if (!webController.exitFullscreen()) {
+                fullscreenView = null
+                viewModel.onFullscreenChanged(false)
+              }
             },
             modifier =
               Modifier.align(Alignment.TopEnd)

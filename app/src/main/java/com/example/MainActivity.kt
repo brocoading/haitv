@@ -120,7 +120,6 @@ class MainActivity : ComponentActivity() {
       }
     } else {
       HaiTvMediaCoordinator.dispatchCommand(MediaCommand.EXIT_PIP_LAYOUT)
-      HaiTvMediaCoordinator.requestWebViewRefresh()
     }
   }
 
@@ -140,7 +139,7 @@ class MainActivity : ComponentActivity() {
         return@preparePipLayoutAndRun
       }
       val currentSnapshot = HaiTvMediaCoordinator.snapshot.value
-      if (!currentSnapshot.hasActiveMedia || !currentSnapshot.isPlaying || !currentSnapshot.isVideo) {
+      if (!currentSnapshot.hasActiveMedia || !currentSnapshot.isVideo) {
         HaiTvMediaCoordinator.setPipTransitioning(false)
         HaiTvMediaCoordinator.dispatchCommand(MediaCommand.EXIT_PIP_LAYOUT)
         return@preparePipLayoutAndRun
@@ -158,11 +157,19 @@ class MainActivity : ComponentActivity() {
   @RequiresApi(Build.VERSION_CODES.O)
   private fun updatePipParamsIfSupported(snapshot: MediaPlaybackSnapshot) {
     if (!packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) return
-    runCatching { setPictureInPictureParams(buildPipParams(snapshot)) }
+    if (!isInPictureInPictureMode && (!snapshot.hasActiveMedia || !snapshot.isVideo)) return
+    runCatching {
+      setPictureInPictureParams(
+        buildPipParams(snapshot, includeSourceRectHint = !isInPictureInPictureMode),
+      )
+    }
   }
 
   @RequiresApi(Build.VERSION_CODES.O)
-  private fun buildPipParams(snapshot: MediaPlaybackSnapshot): PictureInPictureParams {
+  private fun buildPipParams(
+    snapshot: MediaPlaybackSnapshot,
+    includeSourceRectHint: Boolean = true,
+  ): PictureInPictureParams {
     val rawRatio =
       if (snapshot.videoWidth > 0 && snapshot.videoHeight > 0) {
         snapshot.videoWidth.toFloat() / snapshot.videoHeight.toFloat()
@@ -182,22 +189,24 @@ class MainActivity : ComponentActivity() {
         .setAspectRatio(clampedRatio)
         .setActions(HaiTvMediaService.buildPipRemoteActions(this, snapshot.isPlaying))
 
-    val webRect = HaiTvMediaCoordinator.captureLiveVideoSourceRect()
-    if (webRect != null && webRect.width() > 0 && webRect.height() > 0) {
-      val containerW = webRect.width().toFloat()
-      val containerH = webRect.height().toFloat()
-      val targetAspect = clampedRatio.toFloat().coerceIn(0.42f, 2.38f)
-      val hintRect =
-        if (containerW / containerH > targetAspect) {
-          val fittedW = (containerH * targetAspect).toInt().coerceAtLeast(1)
-          val left = webRect.left + ((webRect.width() - fittedW) / 2)
-          android.graphics.Rect(left, webRect.top, left + fittedW, webRect.bottom)
-        } else {
-          val fittedH = (containerW / targetAspect).toInt().coerceAtLeast(1)
-          val top = webRect.top + ((webRect.height() - fittedH) / 2)
-          android.graphics.Rect(webRect.left, top, webRect.right, top + fittedH)
-        }
-      builder.setSourceRectHint(hintRect)
+    if (includeSourceRectHint) {
+      val webRect = HaiTvMediaCoordinator.captureLiveVideoSourceRect()
+      if (webRect != null && webRect.width() > 0 && webRect.height() > 0) {
+        val containerW = webRect.width().toFloat()
+        val containerH = webRect.height().toFloat()
+        val targetAspect = clampedRatio.toFloat().coerceIn(0.42f, 2.38f)
+        val hintRect =
+          if (containerW / containerH > targetAspect) {
+            val fittedW = (containerH * targetAspect).toInt().coerceAtLeast(1)
+            val left = webRect.left + ((webRect.width() - fittedW) / 2)
+            android.graphics.Rect(left, webRect.top, left + fittedW, webRect.bottom)
+          } else {
+            val fittedH = (containerW / targetAspect).toInt().coerceAtLeast(1)
+            val top = webRect.top + ((webRect.height() - fittedH) / 2)
+            android.graphics.Rect(webRect.left, top, webRect.right, top + fittedH)
+          }
+        builder.setSourceRectHint(hintRect)
+      }
     }
 
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {

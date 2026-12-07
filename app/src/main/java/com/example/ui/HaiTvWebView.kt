@@ -47,8 +47,8 @@ class BackgroundPlayableWebView(context: Context) : WebView(context) {
 
   private fun shouldKeepAlive(): Boolean {
     if (isBeingDestroyed || !isAttachedToWindow) return false
-    val snap = HaiTvMediaCoordinator.snapshot.value
-    return keepAliveInBackground || snap.hasActiveMedia
+    return HaiTvMediaCoordinator.isInPipMode.value ||
+      HaiTvMediaCoordinator.isPipTransitioning.value
   }
 
   override fun onWindowVisibilityChanged(visibility: Int) {
@@ -71,6 +71,10 @@ class BackgroundPlayableWebView(context: Context) : WebView(context) {
 class HaiTvWebController {
   internal var webView: BackgroundPlayableWebView? = null
   private var customViewCallback: WebChromeClient.CustomViewCallback? = null
+  private var customViewHiddenListener: (() -> Unit)? = null
+
+  val hasCustomView: Boolean
+    get() = customViewCallback != null
 
   fun goBack() {
     webView?.takeUnless { it.isBeingDestroyed }?.let { if (it.canGoBack()) it.goBack() }
@@ -88,9 +92,25 @@ class HaiTvWebController {
     customViewCallback = callback
   }
 
-  fun exitFullscreen() {
-    customViewCallback?.onCustomViewHidden()
+  internal fun notifyCustomViewHidden() {
     customViewCallback = null
+    val listener = customViewHiddenListener
+    customViewHiddenListener = null
+    listener?.invoke()
+  }
+
+  fun awaitCustomViewHidden(onHidden: () -> Unit) {
+    if (customViewCallback == null) {
+      onHidden()
+    } else {
+      customViewHiddenListener = onHidden
+    }
+  }
+
+  fun exitFullscreen(): Boolean {
+    val cb = customViewCallback ?: return false
+    cb.onCustomViewHidden()
+    return true
   }
 }
 
@@ -170,7 +190,6 @@ fun HaiTvWebView(
           allowContentAccess = true
         }
 
-        setLayerType(View.LAYER_TYPE_HARDWARE, null)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
           settings.safeBrowsingEnabled = true
           setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
@@ -326,7 +345,7 @@ fun HaiTvWebView(
             }
 
             override fun onHideCustomView() {
-              controller.attachCustomViewCallback(null)
+              controller.notifyCustomViewHidden()
               onHideFullscreenView()
             }
 
@@ -454,15 +473,21 @@ fun HaiTvWebView(
     }
 
     HaiTvMediaCoordinator.registerPrePipPreparer { fromUserLeave, onReady ->
+      val hadCustomView = controller.hasCustomView
+      if (hadCustomView) {
+        HaiTvMediaCoordinator.exitFullscreenForPip()
+      }
       if (webView.isBeingDestroyed || !webView.isAttachedToWindow) {
         onReady()
       } else if (fromUserLeave) {
+        webView.resumeTimers()
         webView.evaluateJavascript(
-          "window.__haitvControl && window.__haitvControl.enterPipLayout();",
+          "window.__haitvControl && window.__haitvControl.prepareFullscreenToPip();",
           null,
         )
         onReady()
       } else {
+        webView.resumeTimers()
         val token = (++pipTokenSeq).toString()
         val invoked = java.util.concurrent.atomic.AtomicBoolean(false)
         val finishOnce = Runnable {
@@ -474,16 +499,33 @@ fun HaiTvWebView(
             onReady()
           }
         }
-        activePipToken = token
-        activePipFinish = finishOnce
-        val script =
-          "(function(){if(window.__haitvControl&&window.__haitvControl.enterPipLayoutAndCommit){window.__haitvControl.enterPipLayoutAndCommit('$token');return true;}return false;})();"
-        webView.evaluateJavascript(script) { result ->
-          if (result == "false") {
+        val domStarted = java.util.concurrent.atomic.AtomicBoolean(false)
+        val startDomIsolationAndCommit = Runnable {
+          if (!domStarted.compareAndSet(false, true)) return@Runnable
+          if (webView.isBeingDestroyed) {
             finishOnce.run()
+            return@Runnable
+          }
+          activePipToken = token
+          activePipFinish = finishOnce
+          val script =
+            "(function(){if(window.__haitvControl&&window.__haitvControl.enterPipLayoutAndCommit){window.__haitvControl.enterPipLayoutAndCommit('$token');return true;}return false;})();"
+          webView.evaluateJavascript(script) { result ->
+            if (result == "false") {
+              finishOnce.run()
+            }
           }
         }
-        webView.postDelayed(finishOnce, 140L)
+        if (hadCustomView) {
+          controller.awaitCustomViewHidden {
+            webView.post(startDomIsolationAndCommit)
+          }
+          webView.postDelayed(startDomIsolationAndCommit, 180L)
+          webView.postDelayed(finishOnce, 420L)
+        } else {
+          startDomIsolationAndCommit.run()
+          webView.postDelayed(finishOnce, 220L)
+        }
       }
     }
     val observer = LifecycleEventObserver { _, event ->
