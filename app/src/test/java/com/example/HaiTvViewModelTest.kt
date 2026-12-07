@@ -51,10 +51,17 @@ class HaiTvViewModelTest {
   }
 
   @Test
-  fun `media bridge observer includes detach cleanup and scoped fullscreen video rules`() {
+  fun `media bridge observer includes detach cleanup, visible player filter, and shadow dom cleanup`() {
     val js = HaiTvMediaBridge.MEDIA_OBSERVER_JS
     assertTrue(js.contains("hadActiveMediaReported"))
     assertTrue(js.contains("video:fullscreen"))
     assertTrue(js.contains("resolveMetadata(media, !!force)"))
+    assertTrue(js.contains("isElementVisibleForPlayer"))
+    assertTrue(js.contains("pipInjectedShadowStyles"))
+
+    com.example.media.HaiTvMediaCoordinator.setFullscreenActive(true)
+    assertTrue(com.example.media.HaiTvMediaCoordinator.isFullscreenActive.value)
+    com.example.media.HaiTvMediaCoordinator.setFullscreenActive(false)
+    assertFalse(com.example.media.HaiTvMediaCoordinator.isFullscreenActive.value)
   }
 }

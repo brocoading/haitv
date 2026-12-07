@@ -22,11 +22,14 @@ import com.example.media.MediaCommand
 import com.example.media.MediaPlaybackSnapshot
 import com.example.ui.HaiTvScreen
 import com.example.ui.theme.HaiTvTheme
+import kotlin.math.roundToInt
 import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.distinctUntilChangedBy
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
+  @Volatile private var pendingPipDismissCheck = false
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
     enableEdgeToEdge(
@@ -37,19 +40,27 @@ class MainActivity : ComponentActivity() {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
       lifecycleScope.launch {
         repeatOnLifecycle(Lifecycle.State.STARTED) {
-          HaiTvMediaCoordinator.snapshot
-            .distinctUntilChangedBy { snap ->
-              listOf(
-                snap.hasActiveMedia,
-                snap.isPlaying,
-                snap.isVideo,
-                snap.videoWidth,
-                snap.videoHeight,
-              )
+          combine(
+            HaiTvMediaCoordinator.snapshot,
+            HaiTvMediaCoordinator.isFullscreenActive,
+          ) { snap, isFullscreen -> snap to isFullscreen }
+            .distinctUntilChanged { old, new ->
+              val (s1, f1) = old
+              val (s2, f2) = new
+              s1.hasActiveMedia == s2.hasActiveMedia &&
+                s1.isPlaying == s2.isPlaying &&
+                s1.isVideo == s2.isVideo &&
+                s1.videoWidth == s2.videoWidth &&
+                s1.videoHeight == s2.videoHeight &&
+                f1 == f2 &&
+                (s1.videoRectLeftNorm * 50f).roundToInt() == (s2.videoRectLeftNorm * 50f).roundToInt() &&
+                (s1.videoRectTopNorm * 50f).roundToInt() == (s2.videoRectTopNorm * 50f).roundToInt() &&
+                (s1.videoRectRightNorm * 50f).roundToInt() == (s2.videoRectRightNorm * 50f).roundToInt() &&
+                (s1.videoRectBottomNorm * 50f).roundToInt() == (s2.videoRectBottomNorm * 50f).roundToInt()
             }
-            .collectLatest { snapshot ->
+            .collectLatest { (snapshot, isFullscreen) ->
               if (!HaiTvMediaCoordinator.isPipTransitioning.value) {
-                updatePipParamsIfSupported(snapshot)
+                updatePipParamsIfSupported(snapshot, isFullscreen)
               }
             }
         }
@@ -93,6 +104,7 @@ class MainActivity : ComponentActivity() {
 
   override fun onResume() {
     super.onResume()
+    pendingPipDismissCheck = false
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !isInPictureInPictureMode) {
       if (HaiTvMediaCoordinator.isInPipMode.value) {
         HaiTvMediaCoordinator.setPipMode(false)
@@ -104,12 +116,24 @@ class MainActivity : ComponentActivity() {
     }
   }
 
+  override fun onStop() {
+    super.onStop()
+    if (pendingPipDismissCheck) {
+      pendingPipDismissCheck = false
+      HaiTvMediaCoordinator.dispatchCommand(MediaCommand.PAUSE)
+    }
+  }
+
   override fun onUserLeaveHint() {
     super.onUserLeaveHint()
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      val needsManualLeavePip =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+          HaiTvMediaCoordinator.isFullscreenActive.value
       val snapshot = HaiTvMediaCoordinator.snapshot.value
       if (
-        snapshot.hasActiveMedia &&
+        needsManualLeavePip &&
+          snapshot.hasActiveMedia &&
           snapshot.isPlaying &&
           snapshot.isVideo &&
           !isInPictureInPictureMode &&
@@ -128,11 +152,13 @@ class MainActivity : ComponentActivity() {
     HaiTvMediaCoordinator.setPipTransitioning(false)
     HaiTvMediaCoordinator.setPipMode(isInPictureInPictureMode)
     if (isInPictureInPictureMode) {
+      pendingPipDismissCheck = false
       val snapshot = HaiTvMediaCoordinator.snapshot.value
       if (snapshot.hasActiveMedia && snapshot.isVideo) {
         HaiTvMediaCoordinator.dispatchCommand(MediaCommand.ENTER_PIP_LAYOUT)
       }
     } else {
+      pendingPipDismissCheck = true
       HaiTvMediaCoordinator.dispatchCommand(MediaCommand.EXIT_PIP_LAYOUT)
       HaiTvMediaCoordinator.requestWebViewRefresh()
     }
@@ -159,7 +185,7 @@ class MainActivity : ComponentActivity() {
         HaiTvMediaCoordinator.dispatchCommand(MediaCommand.EXIT_PIP_LAYOUT)
         return@preparePipLayoutAndRun
       }
-      val params = buildPipParams(currentSnapshot)
+      val params = buildPipParams(currentSnapshot, isFullscreenActive = false)
       val entered = runCatching { enterPictureInPictureMode(params) }.getOrDefault(false)
       if (!entered) {
         HaiTvMediaCoordinator.setPipTransitioning(false)
@@ -170,12 +196,28 @@ class MainActivity : ComponentActivity() {
   }
 
   @RequiresApi(Build.VERSION_CODES.O)
-  private fun updatePipParamsIfSupported(snapshot: MediaPlaybackSnapshot) {
+  private fun updatePipParamsIfSupported(
+    snapshot: MediaPlaybackSnapshot,
+    isFullscreenActive: Boolean,
+  ) {
     if (!packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) return
-    if (!isInPictureInPictureMode && (!snapshot.hasActiveMedia || !snapshot.isVideo)) return
+    if (!isInPictureInPictureMode && (!snapshot.hasActiveMedia || !snapshot.isVideo)) {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        runCatching {
+          setPictureInPictureParams(
+            PictureInPictureParams.Builder().setAutoEnterEnabled(false).build(),
+          )
+        }
+      }
+      return
+    }
     runCatching {
       setPictureInPictureParams(
-        buildPipParams(snapshot, includeSourceRectHint = !isInPictureInPictureMode),
+        buildPipParams(
+          snapshot = snapshot,
+          isFullscreenActive = isFullscreenActive,
+          includeSourceRectHint = !isInPictureInPictureMode,
+        ),
       )
     }
   }
@@ -183,6 +225,7 @@ class MainActivity : ComponentActivity() {
   @RequiresApi(Build.VERSION_CODES.O)
   private fun buildPipParams(
     snapshot: MediaPlaybackSnapshot,
+    isFullscreenActive: Boolean = HaiTvMediaCoordinator.isFullscreenActive.value,
     includeSourceRectHint: Boolean = true,
   ): PictureInPictureParams {
     val rawRatio =
@@ -240,7 +283,14 @@ class MainActivity : ComponentActivity() {
     }
 
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-      builder.setAutoEnterEnabled(false)
+      val shouldAutoEnter =
+        !isInPictureInPictureMode &&
+          snapshot.hasActiveMedia &&
+          snapshot.isPlaying &&
+          snapshot.isVideo &&
+          !isFullscreenActive &&
+          !isInMultiWindowMode
+      builder.setAutoEnterEnabled(shouldAutoEnter)
       builder.setSeamlessResizeEnabled(true)
     }
     return builder.build()

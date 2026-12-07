@@ -150,6 +150,9 @@ class HaiTvMediaBridge(
         var pipStyleEl = null;
         var pipWrappedVideo = null;
         var pipVideoElement = null;
+        var pipTaggedAncestors = [];
+        var pipTaggedHidden = [];
+        var pipInjectedShadowStyles = [];
         var isPipLayoutActive = false;
         var pipEnteredAt = 0;
         var lastVideoWidth = 16;
@@ -257,12 +260,32 @@ class HaiTvMediaBridge(
           }
         }
 
+        function isElementVisibleForPlayer(el) {
+          if (!el || !document.contains(el)) return false;
+          if (isPipLayoutActive && el === pipWrappedVideo) return true;
+          try {
+            if (window.getComputedStyle) {
+              var cs = window.getComputedStyle(el);
+              if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) <= 0.01)) {
+                return false;
+              }
+            }
+            if (el.tagName && el.tagName.toLowerCase() === 'video' && el.getBoundingClientRect) {
+              var r = el.getBoundingClientRect();
+              if (!r || r.width < 120 || r.height < 80) {
+                return false;
+              }
+            }
+          } catch (e) {}
+          return true;
+        }
+
         function isPlayableVideoElement(el) {
           return !!(
             el &&
             el.tagName &&
             el.tagName.toLowerCase() === 'video' &&
-            document.contains(el) &&
+            isElementVisibleForPlayer(el) &&
             !el.paused &&
             !el.ended &&
             el.videoWidth > 0 &&
@@ -317,38 +340,51 @@ class HaiTvMediaBridge(
           if (pipVideoElement && pipVideoElement.tagName && pipVideoElement.tagName.toLowerCase() === 'video' && document.contains(pipVideoElement)) {
             return pipVideoElement;
           }
-          if (activeMedia && activeMedia.tagName && activeMedia.tagName.toLowerCase() === 'video' && document.contains(activeMedia)) {
+          if (activeMedia && activeMedia.tagName && activeMedia.tagName.toLowerCase() === 'video' && isElementVisibleForPlayer(activeMedia)) {
             return activeMedia;
           }
           var videos = document.querySelectorAll('video');
           for (var i = 0; i < videos.length; i++) {
-            if (videos[i].currentSrc || videos[i].src || videos[i].readyState > 0) {
+            if (isElementVisibleForPlayer(videos[i]) && (videos[i].currentSrc || videos[i].src || videos[i].readyState > 0)) {
               return videos[i];
             }
           }
-          return videos.length > 0 ? videos[0] : null;
+          return null;
         }
 
         function pickActiveMedia() {
+          var playingVideo = pickPlayingVideo();
+          if (playingVideo) {
+            activeMedia = playingVideo;
+            return activeMedia;
+          }
           var list = document.querySelectorAll('video, audio');
           for (var i = 0; i < list.length; i++) {
-            if (!list[i].paused && !list[i].ended) {
-              activeMedia = list[i];
+            var el = list[i];
+            if (!el.paused && !el.ended) {
+              if (el.tagName && el.tagName.toLowerCase() === 'video' && !isElementVisibleForPlayer(el)) {
+                continue;
+              }
+              activeMedia = el;
               return activeMedia;
             }
           }
           if (activeMedia && document.contains(activeMedia)) {
-            return activeMedia;
-          }
-          for (var j = 0; j < list.length; j++) {
-            if (list[j].readyState > 0 || list[j].currentSrc || list[j].src) {
-              activeMedia = list[j];
+            var isVideoEl = activeMedia.tagName && activeMedia.tagName.toLowerCase() === 'video';
+            if (!isVideoEl || isElementVisibleForPlayer(activeMedia)) {
               return activeMedia;
             }
           }
-          if (list.length > 0) {
-            activeMedia = list[0];
-            return activeMedia;
+          for (var j = 0; j < list.length; j++) {
+            var cand = list[j];
+            var isVid = cand.tagName && cand.tagName.toLowerCase() === 'video';
+            if (isVid && (!isElementVisibleForPlayer(cand) || (cand.videoWidth <= 0 && cand.currentTime <= 0))) {
+              continue;
+            }
+            if (cand.readyState > 0 || cand.currentSrc || cand.src) {
+              activeMedia = cand;
+              return activeMedia;
+            }
           }
           return null;
         }
@@ -638,6 +674,7 @@ class HaiTvMediaBridge(
 
         document.addEventListener('play', function(e) {
           if (e && e.target && (e.target.tagName === 'VIDEO' || e.target.tagName === 'AUDIO')) {
+            if (e.target.tagName === 'VIDEO' && !isElementVisibleForPlayer(e.target)) return;
             activeMedia = e.target;
             userWantedPlaying = true;
             explicitPause = false;
@@ -651,6 +688,7 @@ class HaiTvMediaBridge(
 
         document.addEventListener('playing', function(e) {
           if (e && e.target && (e.target.tagName === 'VIDEO' || e.target.tagName === 'AUDIO')) {
+            if (e.target.tagName === 'VIDEO' && !isElementVisibleForPlayer(e.target)) return;
             activeMedia = e.target;
             userWantedPlaying = true;
             explicitPause = false;
@@ -692,6 +730,7 @@ class HaiTvMediaBridge(
         for (var k = 0; k < otherEvents.length; k++) {
           document.addEventListener(otherEvents[k], function(e) {
             if (e && e.target && (e.target.tagName === 'VIDEO' || e.target.tagName === 'AUDIO')) {
+              if (e.target.tagName === 'VIDEO' && !isElementVisibleForPlayer(e.target)) return;
               activeMedia = e.target;
               reportState(true);
             }
@@ -708,6 +747,7 @@ class HaiTvMediaBridge(
 
         document.addEventListener('timeupdate', function(e) {
           if (e && e.target && (e.target.tagName === 'VIDEO' || e.target.tagName === 'AUDIO')) {
+            if (e.target.tagName === 'VIDEO' && !isElementVisibleForPlayer(e.target)) return;
             if (!activeMedia || !e.target.paused) activeMedia = e.target;
             reportState(false);
           }
@@ -851,6 +891,7 @@ class HaiTvMediaBridge(
                 cloned.id = '__haitv_pip_shadow_style__';
                 cloned.textContent = pipStyleEl.textContent;
                 rootNode.appendChild(cloned);
+                pipInjectedShadowStyles.push(cloned);
               }
             } catch (e) {}
             var chain = [];
@@ -870,6 +911,9 @@ class HaiTvMediaBridge(
                 if (current.getAttribute('data-haitv-pip') !== 'ancestor') {
                   current.setAttribute('data-haitv-pip', 'ancestor');
                 }
+                if (pipTaggedAncestors.indexOf(current) === -1) {
+                  pipTaggedAncestors.push(current);
+                }
               }
               var children = parent.children;
               if (!children) continue;
@@ -883,6 +927,9 @@ class HaiTvMediaBridge(
                 }
                 if (sibling.getAttribute('data-haitv-pip') !== 'hidden') {
                   sibling.setAttribute('data-haitv-pip', 'hidden');
+                }
+                if (pipTaggedHidden.indexOf(sibling) === -1) {
+                  pipTaggedHidden.push(sibling);
                 }
               }
             }
@@ -1006,20 +1053,47 @@ class HaiTvMediaBridge(
               }
               pipWrappedVideo = null;
             }
+            function clearPipAncestorNode(node) {
+              if (!node) return;
+              try {
+                node.classList.remove('__haitv_pip_ancestor__');
+                if (node.getAttribute('data-haitv-pip') === 'ancestor') {
+                  node.removeAttribute('data-haitv-pip');
+                }
+              } catch (e) {}
+            }
+            function clearPipHiddenNode(node) {
+              if (!node) return;
+              try {
+                node.classList.remove('__haitv_pip_hidden__');
+                if (node.getAttribute('data-haitv-pip') === 'hidden') {
+                  node.removeAttribute('data-haitv-pip');
+                }
+              } catch (e) {}
+            }
+            for (var a = 0; a < pipTaggedAncestors.length; a++) {
+              clearPipAncestorNode(pipTaggedAncestors[a]);
+            }
+            pipTaggedAncestors = [];
             var taggedAncestors = document.querySelectorAll('.__haitv_pip_ancestor__, [data-haitv-pip="ancestor"]');
             for (var i = 0; i < taggedAncestors.length; i++) {
-              taggedAncestors[i].classList.remove('__haitv_pip_ancestor__');
-              if (taggedAncestors[i].getAttribute('data-haitv-pip') === 'ancestor') {
-                taggedAncestors[i].removeAttribute('data-haitv-pip');
-              }
+              clearPipAncestorNode(taggedAncestors[i]);
             }
+            for (var h = 0; h < pipTaggedHidden.length; h++) {
+              clearPipHiddenNode(pipTaggedHidden[h]);
+            }
+            pipTaggedHidden = [];
             var taggedHidden = document.querySelectorAll('.__haitv_pip_hidden__, [data-haitv-pip="hidden"]');
             for (var j = 0; j < taggedHidden.length; j++) {
-              taggedHidden[j].classList.remove('__haitv_pip_hidden__');
-              if (taggedHidden[j].getAttribute('data-haitv-pip') === 'hidden') {
-                taggedHidden[j].removeAttribute('data-haitv-pip');
-              }
+              clearPipHiddenNode(taggedHidden[j]);
             }
+            for (var sIdx = 0; sIdx < pipInjectedShadowStyles.length; sIdx++) {
+              try {
+                var st = pipInjectedShadowStyles[sIdx];
+                if (st && st.parentNode) st.parentNode.removeChild(st);
+              } catch (e) {}
+            }
+            pipInjectedShadowStyles = [];
             if (document.documentElement) {
               document.documentElement.classList.remove('__haitv_pip_root__');
               document.documentElement.removeAttribute('data-haitv-pip-mode');

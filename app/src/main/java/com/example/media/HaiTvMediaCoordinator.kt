@@ -28,6 +28,9 @@ object HaiTvMediaCoordinator {
   private val _isPipTransitioning = MutableStateFlow(false)
   val isPipTransitioning: StateFlow<Boolean> = _isPipTransitioning.asStateFlow()
 
+  private val _isFullscreenActive = MutableStateFlow(false)
+  val isFullscreenActive: StateFlow<Boolean> = _isFullscreenActive.asStateFlow()
+
   @Volatile var videoSourceRect: Rect? = null
   @Volatile private var isServiceRunning = false
   private val serviceStartPending = AtomicBoolean(false)
@@ -37,7 +40,7 @@ object HaiTvMediaCoordinator {
   @Volatile private var webViewRefreshAction: (() -> Unit)? = null
   @Volatile private var webViewTrimMemoryAction: ((Int) -> Unit)? = null
   @Volatile private var commandExecutor: ((MediaCommandEvent) -> Unit)? = null
-  @Volatile private var exitFullscreenAction: (() -> Boolean)? = null
+  @Volatile private var exitFullscreenAction: ((Boolean) -> Boolean)? = null
 
   fun registerPrePipPreparer(preparer: ((fromUserLeave: Boolean, onReady: () -> Unit) -> Unit)?) {
     prePipPreparer = preparer
@@ -63,11 +66,16 @@ object HaiTvMediaCoordinator {
     commandExecutor = executor
   }
 
-  fun registerExitFullscreenAction(action: (() -> Boolean)?) {
+  fun registerExitFullscreenAction(action: ((Boolean) -> Boolean)?) {
     exitFullscreenAction = action
   }
 
-  fun exitFullscreenForPip(): Boolean = exitFullscreenAction?.invoke() == true
+  fun setFullscreenActive(active: Boolean) {
+    _isFullscreenActive.value = active
+  }
+
+  fun exitFullscreenForPip(immediateHide: Boolean = false): Boolean =
+    exitFullscreenAction?.invoke(immediateHide) == true
 
   fun trimMemory(level: Int) {
     webViewTrimMemoryAction?.invoke(level)
@@ -89,7 +97,7 @@ object HaiTvMediaCoordinator {
     if (preparer != null) {
       preparer(fromUserLeave, onReady)
     } else {
-      exitFullscreenForPip()
+      exitFullscreenForPip(immediateHide = fromUserLeave)
       dispatchCommand(MediaCommand.ENTER_PIP_LAYOUT)
       onReady()
     }
@@ -167,6 +175,7 @@ object HaiTvMediaCoordinator {
   fun clearMedia(appContext: Context) {
     _snapshot.value = MediaPlaybackSnapshot()
     _isPipTransitioning.value = false
+    _isFullscreenActive.value = false
     videoSourceRect = null
     serviceStartPending.set(false)
     if (isServiceRunning) {

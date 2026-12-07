@@ -190,12 +190,14 @@ fun HaiTvScreen(
   }
 
   DisposableEffect(webController) {
-    HaiTvMediaCoordinator.registerExitFullscreenAction {
-      val hadFullscreen = fullscreenView != null
+    HaiTvMediaCoordinator.registerExitFullscreenAction { immediateHide ->
+      val hadFullscreen = fullscreenView != null || webController.hasCustomView
       if (hadFullscreen) {
-        if (!webController.exitFullscreen()) {
+        val handledByCallback = webController.exitFullscreen()
+        if (!handledByCallback || immediateHide) {
           fullscreenView = null
           viewModel.onFullscreenChanged(false)
+          HaiTvMediaCoordinator.setFullscreenActive(false)
         }
       }
       hadFullscreen
@@ -252,6 +254,7 @@ fun HaiTvScreen(
       if (!webController.exitFullscreen()) {
         fullscreenView = null
         viewModel.onFullscreenChanged(false)
+        HaiTvMediaCoordinator.setFullscreenActive(false)
       }
     } else if (uiState.canGoBack) {
       webController.goBack()
@@ -261,11 +264,17 @@ fun HaiTvScreen(
   Box(
     modifier =
       Modifier.fillMaxSize()
-        .background(if (isFullscreenForPip) Color.Black else MaterialTheme.colorScheme.background),
+        .background(
+          if (isFullscreenForPip || fullscreenView != null) {
+            Color.Black
+          } else {
+            MaterialTheme.colorScheme.background
+          },
+        ),
   ) {
     val contentModifier =
       Modifier.fillMaxSize().windowInsetsPadding(
-        if (isFullscreenForPip) {
+        if (isFullscreenForPip || fullscreenView != null) {
           WindowInsets(0, 0, 0, 0)
         } else {
           WindowInsets.safeDrawing.union(WindowInsets.ime)
@@ -284,10 +293,12 @@ fun HaiTvScreen(
         onShowFullscreenView = { view ->
           fullscreenView = view
           viewModel.onFullscreenChanged(true)
+          HaiTvMediaCoordinator.setFullscreenActive(true)
         },
         onHideFullscreenView = {
           fullscreenView = null
           viewModel.onFullscreenChanged(false)
+          HaiTvMediaCoordinator.setFullscreenActive(false)
         },
         modifier = Modifier.fillMaxSize().testTag("haitv_webview"),
       )
@@ -316,7 +327,7 @@ fun HaiTvScreen(
             mediaSnapshot.isVideo,
         enter = fadeIn(tween(180)),
         exit = if (isFullscreenForPip) ExitTransition.None else fadeOut(tween(180)),
-        modifier = Modifier.align(Alignment.TopEnd).padding(top = 12.dp, end = 12.dp),
+        modifier = Modifier.align(Alignment.BottomEnd).padding(end = 16.dp, bottom = 20.dp),
       ) {
         PipQuickActionPill(onEnterPip = onEnterPip)
       }

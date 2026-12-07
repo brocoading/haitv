@@ -54,10 +54,11 @@ class BackgroundPlayableWebView(context: Context) : WebView(context) {
 class HaiTvWebController {
   internal var webView: BackgroundPlayableWebView? = null
   private var customViewCallback: WebChromeClient.CustomViewCallback? = null
+  private var activeCustomView: View? = null
   private var customViewHiddenListener: (() -> Unit)? = null
 
   val hasCustomView: Boolean
-    get() = customViewCallback != null
+    get() = customViewCallback != null || activeCustomView != null
 
   fun goBack() {
     webView?.takeUnless { it.isBeingDestroyed }?.let { if (it.canGoBack()) it.goBack() }
@@ -71,19 +72,25 @@ class HaiTvWebController {
     webView?.takeUnless { it.isBeingDestroyed }?.loadUrl(homeUrl)
   }
 
-  internal fun attachCustomViewCallback(callback: WebChromeClient.CustomViewCallback?) {
+  internal fun attachCustomView(view: View, callback: WebChromeClient.CustomViewCallback?) {
+    val previousCallback = customViewCallback
+    if (previousCallback != null && previousCallback !== callback) {
+      runCatching { previousCallback.onCustomViewHidden() }
+    }
+    activeCustomView = view
     customViewCallback = callback
   }
 
   internal fun notifyCustomViewHidden() {
     customViewCallback = null
+    activeCustomView = null
     val listener = customViewHiddenListener
     customViewHiddenListener = null
     listener?.invoke()
   }
 
   fun awaitCustomViewHidden(onHidden: () -> Unit) {
-    if (customViewCallback == null) {
+    if (!hasCustomView) {
       onHidden()
     } else {
       customViewHiddenListener = onHidden
@@ -91,7 +98,11 @@ class HaiTvWebController {
   }
 
   fun exitFullscreen(): Boolean {
-    val cb = customViewCallback ?: return false
+    val cb = customViewCallback
+    if (cb == null) {
+      activeCustomView = null
+      return false
+    }
     cb.onCustomViewHidden()
     return true
   }
@@ -344,11 +355,12 @@ fun HaiTvWebView(
                 callback?.onCustomViewHidden()
                 return
               }
-              controller.attachCustomViewCallback(callback)
+              controller.attachCustomView(view, callback)
               onShowFullscreenView(view)
             }
 
             override fun onHideCustomView() {
+              if (!controller.hasCustomView) return
               controller.notifyCustomViewHidden()
               onHideFullscreenView()
             }
@@ -465,7 +477,7 @@ fun HaiTvWebView(
     HaiTvMediaCoordinator.registerPrePipPreparer { fromUserLeave, onReady ->
       val hadCustomView = controller.hasCustomView
       if (hadCustomView) {
-        HaiTvMediaCoordinator.exitFullscreenForPip()
+        HaiTvMediaCoordinator.exitFullscreenForPip(immediateHide = fromUserLeave)
       }
       if (webView.isBeingDestroyed || !webView.isAttachedToWindow || !hadCustomView) {
         onReady()
