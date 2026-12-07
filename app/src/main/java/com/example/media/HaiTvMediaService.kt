@@ -26,6 +26,7 @@ import android.os.PowerManager
 import android.os.SystemClock
 import androidx.annotation.RequiresApi
 import androidx.core.app.ServiceCompat
+import androidx.core.graphics.scale
 import com.example.MainActivity
 import com.example.R
 import java.io.ByteArrayOutputStream
@@ -331,7 +332,7 @@ class HaiTvMediaService : Service() {
         val scale = minOf(maxDim.toFloat() / decoded.width, maxDim.toFloat() / decoded.height)
         val scaledW = (decoded.width * scale).toInt().coerceAtLeast(1)
         val scaledH = (decoded.height * scale).toInt().coerceAtLeast(1)
-        val scaled = Bitmap.createScaledBitmap(decoded, scaledW, scaledH, true)
+        val scaled = decoded.scale(scaledW, scaledH)
         if (scaled !== decoded) {
           decoded.recycle()
         }

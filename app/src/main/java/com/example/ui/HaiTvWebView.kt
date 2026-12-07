@@ -35,6 +35,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import androidx.core.graphics.toColorInt
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -149,7 +150,7 @@ fun HaiTvWebView(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.MATCH_PARENT,
           )
-        setBackgroundColor(android.graphics.Color.parseColor("#080D20"))
+        setBackgroundColor("#080D20".toColorInt())
         isVerticalScrollBarEnabled = false
         isHorizontalScrollBarEnabled = false
         overScrollMode = View.OVER_SCROLL_NEVER
@@ -306,7 +307,12 @@ fun HaiTvWebView(
               currentUrlHolder[0] = urlToRestore
               HaiTvMediaCoordinator.clearMedia(context.applicationContext)
               onHideFullscreenView()
-              val didCrash = detail?.didCrash() ?: true
+              val didCrash =
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                  detail?.didCrash() ?: true
+                } else {
+                  true
+                }
               if (!didCrash || recoveryAttempts < 3) {
                 if (didCrash) {
                   recoveryAttempts++

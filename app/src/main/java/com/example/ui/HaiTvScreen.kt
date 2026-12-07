@@ -224,6 +224,8 @@ fun HaiTvScreen(
         }
         if (isCompactHandset && !inMultiWindow && mediaSnapshot.videoWidth >= mediaSnapshot.videoHeight) {
           activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        } else {
+          activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         }
       } else if (!isInPipMode && !isPipTransitioning) {
         controller.show(WindowInsetsCompat.Type.systemBars())
