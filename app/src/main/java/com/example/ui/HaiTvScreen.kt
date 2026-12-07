@@ -108,7 +108,7 @@ fun HaiTvScreen(
   val mediaSnapshot by HaiTvMediaCoordinator.snapshot.collectAsStateWithLifecycle()
   val isInPipMode by HaiTvMediaCoordinator.isInPipMode.collectAsStateWithLifecycle()
   val isPipTransitioning by HaiTvMediaCoordinator.isPipTransitioning.collectAsStateWithLifecycle()
-  val isFullscreenForPip = isInPipMode || isPipTransitioning
+  val isFullscreenForPip = isInPipMode
   val webController = remember { HaiTvWebController() }
   var fullscreenView by remember { mutableStateOf<View?>(null) }
   val context = LocalContext.current

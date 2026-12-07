@@ -192,27 +192,41 @@ class MainActivity : ComponentActivity() {
     if (includeSourceRectHint) {
       val webRect = HaiTvMediaCoordinator.captureLiveVideoSourceRect()
       if (webRect != null && webRect.width() > 0 && webRect.height() > 0) {
-        val containerW = webRect.width().toFloat()
-        val containerH = webRect.height().toFloat()
-        val targetAspect = clampedRatio.toFloat().coerceIn(0.42f, 2.38f)
+        val hasNormRect =
+          (snapshot.videoRectRightNorm - snapshot.videoRectLeftNorm) > 0.05f &&
+            (snapshot.videoRectBottomNorm - snapshot.videoRectTopNorm) > 0.05f
         val hintRect =
-          if (containerW / containerH > targetAspect) {
-            val fittedW = (containerH * targetAspect).toInt().coerceAtLeast(1)
-            val left = webRect.left + ((webRect.width() - fittedW) / 2)
-            android.graphics.Rect(left, webRect.top, left + fittedW, webRect.bottom)
+          if (hasNormRect) {
+            val l = (webRect.left + (webRect.width() * snapshot.videoRectLeftNorm).toInt())
+              .coerceIn(webRect.left, webRect.right - 1)
+            val t = (webRect.top + (webRect.height() * snapshot.videoRectTopNorm).toInt())
+              .coerceIn(webRect.top, webRect.bottom - 1)
+            val r = (webRect.left + (webRect.width() * snapshot.videoRectRightNorm).toInt())
+              .coerceIn(l + 1, webRect.right)
+            val b = (webRect.top + (webRect.height() * snapshot.videoRectBottomNorm).toInt())
+              .coerceIn(t + 1, webRect.bottom)
+            android.graphics.Rect(l, t, r, b)
           } else {
-            val fittedH = (containerW / targetAspect).toInt().coerceAtLeast(1)
-            val top = webRect.top + ((webRect.height() - fittedH) / 2)
-            android.graphics.Rect(webRect.left, top, webRect.right, top + fittedH)
+            val containerW = webRect.width().toFloat()
+            val containerH = webRect.height().toFloat()
+            val targetAspect = clampedRatio.toFloat().coerceIn(0.42f, 2.38f)
+            if (containerW / containerH > targetAspect) {
+              val fittedW = (containerH * targetAspect).toInt().coerceAtLeast(1)
+              val left = webRect.left + ((webRect.width() - fittedW) / 2)
+              android.graphics.Rect(left, webRect.top, left + fittedW, webRect.bottom)
+            } else {
+              val fittedH = (containerW / targetAspect).toInt().coerceAtLeast(1)
+              val top = webRect.top + ((webRect.height() - fittedH) / 2)
+              android.graphics.Rect(webRect.left, top, webRect.right, top + fittedH)
+            }
           }
         builder.setSourceRectHint(hintRect)
       }
     }
 
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-      // Disable seamless resize & auto-enter for WebView PiP to prevent FrameEvents buffer stalls/black screens
       builder.setAutoEnterEnabled(false)
-      builder.setSeamlessResizeEnabled(false)
+      builder.setSeamlessResizeEnabled(true)
     }
     return builder.build()
   }

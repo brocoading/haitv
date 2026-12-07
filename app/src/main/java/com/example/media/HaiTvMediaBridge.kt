@@ -147,6 +147,10 @@ class HaiTvMediaBridge(
         var pipEnteredAt = 0;
         var lastVideoWidth = 16;
         var lastVideoHeight = 9;
+        var lastRectLeft = 0;
+        var lastRectTop = 0;
+        var lastRectRight = 1;
+        var lastRectBottom = 1;
         var appInBackground = false;
         var userWantedPlaying = false;
         var explicitPause = false;
@@ -206,9 +210,7 @@ class HaiTvMediaBridge(
                 }
                 activeMedia = video;
                 pipVideoElement = video;
-                if (window.__haitvControl && window.__haitvControl.enterPipLayout) {
-                  window.__haitvControl.enterPipLayout();
-                }
+                exitDocumentFullscreenIfActive();
                 reportState(true);
                 var bridge = window.$BRIDGE_NAME;
                 if (bridge && bridge.requestNativePip) {
@@ -561,7 +563,7 @@ class HaiTvMediaBridge(
             lastVideoWidth = media.videoWidth;
             lastVideoHeight = media.videoHeight;
           }
-          var inPipGraceWindow = isPipLayoutActive && ((Date.now() - pipEnteredAt) < 1800);
+          var inPipGraceWindow = pipEnteredAt > 0 && ((Date.now() - pipEnteredAt) < 1800);
           var isVideo = !!hasVideoFrames || (isVideoTag && isPipLayoutActive);
           var isPlaying = (!media.paused && !media.ended) || (inPipGraceWindow && userWantedPlaying && !explicitPause && !media.ended);
           var meta = resolveMetadata(media);
@@ -569,6 +571,20 @@ class HaiTvMediaBridge(
           var durMs = (isFinite(media.duration) && media.duration > 0) ? media.duration * 1000 : 0;
           var vw = hasVideoFrames ? media.videoWidth : (lastVideoWidth > 0 ? lastVideoWidth : 16);
           var vh = hasVideoFrames ? media.videoHeight : (lastVideoHeight > 0 ? lastVideoHeight : 9);
+
+          if (force && hasVideoFrames && !isPipLayoutActive && media.getBoundingClientRect) {
+            try {
+              var vr = media.getBoundingClientRect();
+              var iw = window.innerWidth || 0;
+              var ih = window.innerHeight || 0;
+              if (vr && iw > 0 && ih > 0 && vr.width > 16 && vr.height > 16) {
+                lastRectLeft = Math.max(0, Math.min(1, vr.left / iw));
+                lastRectTop = Math.max(0, Math.min(1, vr.top / ih));
+                lastRectRight = Math.max(lastRectLeft, Math.min(1, vr.right / iw));
+                lastRectBottom = Math.max(lastRectTop, Math.min(1, vr.bottom / ih));
+              }
+            } catch (e) {}
+          }
 
           bridge.onMediaStateUpdate(
             true,
@@ -582,10 +598,10 @@ class HaiTvMediaBridge(
             durMs,
             vw,
             vh,
-            0,
-            0,
-            0,
-            0
+            lastRectLeft,
+            lastRectTop,
+            lastRectRight,
+            lastRectBottom
           );
         }
 
@@ -620,7 +636,7 @@ class HaiTvMediaBridge(
         document.addEventListener('pause', function(e) {
           if (e && e.target && (e.target.tagName === 'VIDEO' || e.target.tagName === 'AUDIO')) {
             var target = e.target;
-            var inPipGraceWindow = isPipLayoutActive && ((Date.now() - pipEnteredAt) < 1800);
+            var inPipGraceWindow = pipEnteredAt > 0 && ((Date.now() - pipEnteredAt) < 1800);
             var recentForegroundTap = !appInBackground && !inPipGraceWindow && (Date.now() - lastUserInputAt) < 1200;
             if ((appInBackground || inPipGraceWindow) && userWantedPlaying && !explicitPause && !target.ended) {
               scheduleBackgroundResume(target);
@@ -648,9 +664,6 @@ class HaiTvMediaBridge(
           document.addEventListener(otherEvents[k], function(e) {
             if (e && e.target && (e.target.tagName === 'VIDEO' || e.target.tagName === 'AUDIO')) {
               activeMedia = e.target;
-              if (isPipLayoutActive && window.__haitvControl && e.target.tagName === 'VIDEO') {
-                window.__haitvControl.applyInlineVideoFullscreen(e.target);
-              }
               reportState(true);
             }
           }, true);
@@ -659,9 +672,8 @@ class HaiTvMediaBridge(
         window.addEventListener('resize', function() {
           if (isPipLayoutActive && window.__haitvControl) {
             window.__haitvControl.refreshPipIsolation();
-            if (pipWrappedVideo && document.contains(pipWrappedVideo)) {
-              window.__haitvControl.applyInlineVideoFullscreen(pipWrappedVideo);
-            }
+          } else {
+            reportState(true);
           }
         });
 
@@ -917,7 +929,6 @@ class HaiTvMediaBridge(
             return true;
           },
           prepareFullscreenToPip: function() {
-            isPipLayoutActive = true;
             pipEnteredAt = Date.now();
             var m = pickActiveMedia();
             if (m && !m.paused && !m.ended) {
@@ -925,43 +936,21 @@ class HaiTvMediaBridge(
               explicitPause = false;
             }
             var hadFs = exitDocumentFullscreenIfActive();
-            this.enterPipLayout();
+            reportState(true);
             return hadFs;
           },
           enterPipLayoutAndCommit: function(token) {
-            var self = this;
-            var hadFs = this.prepareFullscreenToPip();
-            var committed = false;
+            this.enterPipLayout();
             var notify = function() {
-              if (committed) return;
-              committed = true;
-              self.enterPipLayout();
               var bridge = window.$BRIDGE_NAME;
               if (bridge && bridge.onPipLayoutCommitted) {
                 bridge.onPipLayoutCommitted(token || '');
               }
             };
-            var scheduleFrames = function() {
-              self.enterPipLayout();
-              if (typeof requestAnimationFrame === 'function') {
-                requestAnimationFrame(function() {
-                  requestAnimationFrame(notify);
-                });
-              } else {
-                setTimeout(notify, 16);
-              }
-            };
-            if (hadFs) {
-              var onFsDone = function() {
-                document.removeEventListener('fullscreenchange', onFsDone, true);
-                document.removeEventListener('webkitfullscreenchange', onFsDone, true);
-                setTimeout(scheduleFrames, 32);
-              };
-              document.addEventListener('fullscreenchange', onFsDone, true);
-              document.addEventListener('webkitfullscreenchange', onFsDone, true);
-              setTimeout(scheduleFrames, 180);
+            if (typeof requestAnimationFrame === 'function') {
+              requestAnimationFrame(notify);
             } else {
-              scheduleFrames();
+              setTimeout(notify, 16);
             }
           },
           exitPipLayout: function() {

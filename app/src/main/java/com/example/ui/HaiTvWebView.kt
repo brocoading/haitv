@@ -44,28 +44,6 @@ import com.example.media.HaiTvMediaCoordinator
 class BackgroundPlayableWebView(context: Context) : WebView(context) {
   @Volatile var keepAliveInBackground: Boolean = false
   @Volatile var isBeingDestroyed: Boolean = false
-
-  private fun shouldKeepAlive(): Boolean {
-    if (isBeingDestroyed || !isAttachedToWindow) return false
-    return HaiTvMediaCoordinator.isInPipMode.value ||
-      HaiTvMediaCoordinator.isPipTransitioning.value
-  }
-
-  override fun onWindowVisibilityChanged(visibility: Int) {
-    if (shouldKeepAlive() && visibility != View.VISIBLE) {
-      super.onWindowVisibilityChanged(View.VISIBLE)
-    } else {
-      super.onWindowVisibilityChanged(visibility)
-    }
-  }
-
-  override fun onVisibilityAggregated(isVisible: Boolean) {
-    if (shouldKeepAlive() && !isVisible) {
-      super.onVisibilityAggregated(true)
-    } else {
-      super.onVisibilityAggregated(isVisible)
-    }
-  }
 }
 
 class HaiTvWebController {
@@ -477,7 +455,7 @@ fun HaiTvWebView(
       if (hadCustomView) {
         HaiTvMediaCoordinator.exitFullscreenForPip()
       }
-      if (webView.isBeingDestroyed || !webView.isAttachedToWindow) {
+      if (webView.isBeingDestroyed || !webView.isAttachedToWindow || !hadCustomView) {
         onReady()
       } else if (fromUserLeave) {
         webView.resumeTimers()
@@ -488,44 +466,20 @@ fun HaiTvWebView(
         onReady()
       } else {
         webView.resumeTimers()
-        val token = (++pipTokenSeq).toString()
         val invoked = java.util.concurrent.atomic.AtomicBoolean(false)
         val finishOnce = Runnable {
           if (invoked.compareAndSet(false, true)) {
-            if (activePipToken == token) {
-              activePipToken = null
-              activePipFinish = null
-            }
             onReady()
           }
         }
-        val domStarted = java.util.concurrent.atomic.AtomicBoolean(false)
-        val startDomIsolationAndCommit = Runnable {
-          if (!domStarted.compareAndSet(false, true)) return@Runnable
-          if (webView.isBeingDestroyed) {
-            finishOnce.run()
-            return@Runnable
-          }
-          activePipToken = token
-          activePipFinish = finishOnce
-          val script =
-            "(function(){if(window.__haitvControl&&window.__haitvControl.enterPipLayoutAndCommit){window.__haitvControl.enterPipLayoutAndCommit('$token');return true;}return false;})();"
-          webView.evaluateJavascript(script) { result ->
-            if (result == "false") {
-              finishOnce.run()
-            }
-          }
+        controller.awaitCustomViewHidden {
+          webView.post(finishOnce)
         }
-        if (hadCustomView) {
-          controller.awaitCustomViewHidden {
-            webView.post(startDomIsolationAndCommit)
-          }
-          webView.postDelayed(startDomIsolationAndCommit, 180L)
-          webView.postDelayed(finishOnce, 420L)
-        } else {
-          startDomIsolationAndCommit.run()
-          webView.postDelayed(finishOnce, 220L)
-        }
+        webView.evaluateJavascript(
+          "window.__haitvControl && window.__haitvControl.prepareFullscreenToPip();",
+          null,
+        )
+        webView.postDelayed(finishOnce, 220L)
       }
     }
     val observer = LifecycleEventObserver { _, event ->
