@@ -114,7 +114,11 @@ fun HaiTvScreen(
 
   var hasPromptedNotificationPermission by rememberSaveable { mutableStateOf(false) }
   val notificationPermissionLauncher =
-    rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { _ -> }
+    rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { isGranted ->
+      if (isGranted) {
+        HaiTvMediaCoordinator.forceNotificationRefresh(context.applicationContext)
+      }
+    }
 
   LaunchedEffect(uiState.isInitialSplashVisible) {
     if (

@@ -36,6 +36,7 @@ object HaiTvMediaCoordinator {
   @Volatile private var webViewRectProvider: (() -> Rect?)? = null
   @Volatile private var webViewRefreshAction: (() -> Unit)? = null
   @Volatile private var webViewTrimMemoryAction: ((Int) -> Unit)? = null
+  @Volatile private var commandExecutor: ((MediaCommandEvent) -> Unit)? = null
 
   fun registerPrePipPreparer(preparer: ((fromUserLeave: Boolean, onReady: () -> Unit) -> Unit)?) {
     prePipPreparer = preparer
@@ -55,6 +56,10 @@ object HaiTvMediaCoordinator {
 
   fun registerWebViewTrimMemoryAction(action: ((Int) -> Unit)?) {
     webViewTrimMemoryAction = action
+  }
+
+  fun registerCommandExecutor(executor: ((MediaCommandEvent) -> Unit)?) {
+    commandExecutor = executor
   }
 
   fun trimMemory(level: Int) {
@@ -93,7 +98,6 @@ object HaiTvMediaCoordinator {
   }
 
   fun updateSnapshot(appContext: Context, next: MediaPlaybackSnapshot) {
-    val previous = _snapshot.value
     _snapshot.value = next
 
     if (next.hasActiveMedia && next.isPlaying && !isServiceRunning) {
@@ -107,18 +111,34 @@ object HaiTvMediaCoordinator {
           serviceStartPending.set(false)
         }
       }
-    } else if (!next.hasActiveMedia && previous.hasActiveMedia && (isServiceRunning || serviceStartPending.get())) {
-      serviceStartPending.set(false)
-      val intent =
-        Intent(appContext, HaiTvMediaService::class.java).apply {
-          action = HaiTvMediaService.ACTION_STOP
-        }
+    }
+  }
+
+  fun forceNotificationRefresh(appContext: Context) {
+    val current = _snapshot.value
+    if (!current.hasActiveMedia) return
+    val intent =
+      Intent(appContext, HaiTvMediaService::class.java).apply {
+        action = HaiTvMediaService.ACTION_REFRESH_NOTIFICATION
+      }
+    if (isServiceRunning) {
       runCatching { appContext.startService(intent) }
+    } else if (serviceStartPending.compareAndSet(false, true)) {
+      val started = runCatching { ContextCompat.startForegroundService(appContext, intent) }.isSuccess
+      if (!started) {
+        serviceStartPending.set(false)
+      }
     }
   }
 
   fun dispatchCommand(command: MediaCommand, positionMs: Long = 0L) {
-    _commands.tryEmit(MediaCommandEvent(command = command, positionMs = positionMs))
+    val event = MediaCommandEvent(command = command, positionMs = positionMs)
+    val executor = commandExecutor
+    if (executor != null) {
+      executor(event)
+    } else {
+      _commands.tryEmit(event)
+    }
   }
 
   fun requestPip(enter: Boolean) {
@@ -140,6 +160,7 @@ object HaiTvMediaCoordinator {
     _snapshot.value = MediaPlaybackSnapshot()
     _isPipTransitioning.value = false
     videoSourceRect = null
+    serviceStartPending.set(false)
     if (isServiceRunning) {
       val intent =
         Intent(appContext, HaiTvMediaService::class.java).apply {

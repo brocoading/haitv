@@ -48,7 +48,7 @@ class BackgroundPlayableWebView(context: Context) : WebView(context) {
   private fun shouldKeepAlive(): Boolean {
     if (isBeingDestroyed || !isAttachedToWindow) return false
     val snap = HaiTvMediaCoordinator.snapshot.value
-    return keepAliveInBackground || (snap.hasActiveMedia && snap.isPlaying)
+    return keepAliveInBackground || snap.hasActiveMedia
   }
 
   override fun onWindowVisibilityChanged(visibility: Int) {
@@ -380,16 +380,8 @@ fun HaiTvWebView(
     }
 
   LaunchedEffect(webView) {
-    HaiTvMediaCoordinator.commands.collect { event ->
-      if (!webView.isBeingDestroyed) {
-        webView.evaluateJavascript(HaiTvMediaBridge.buildCommandScript(event), null)
-      }
-    }
-  }
-
-  LaunchedEffect(webView) {
     HaiTvMediaCoordinator.snapshot.collect { snap ->
-      webView.keepAliveInBackground = snap.hasActiveMedia && snap.isPlaying
+      webView.keepAliveInBackground = snap.hasActiveMedia
       if (snap.hasActiveMedia && snap.isVideo && snap.isPlaying) {
         val webRect = android.graphics.Rect()
         if (webView.getGlobalVisibleRect(webRect) && webRect.width() > 0 && webRect.height() > 0) {
@@ -405,6 +397,14 @@ fun HaiTvWebView(
 
   DisposableEffect(lifecycleOwner, webView) {
     controller.webView = webView
+    HaiTvMediaCoordinator.registerCommandExecutor { event ->
+      webView.post {
+        if (!webView.isBeingDestroyed) {
+          webView.resumeTimers()
+          webView.evaluateJavascript(HaiTvMediaBridge.buildCommandScript(event), null)
+        }
+      }
+    }
     HaiTvMediaCoordinator.registerWebViewRectProvider {
       if (webView.isBeingDestroyed || !webView.isAttachedToWindow) {
         null
@@ -529,6 +529,7 @@ fun HaiTvWebView(
       webView.isBeingDestroyed = true
       activePipToken = null
       activePipFinish = null
+      HaiTvMediaCoordinator.registerCommandExecutor(null)
       HaiTvMediaCoordinator.registerPipFrameCommitListener(null)
       HaiTvMediaCoordinator.registerPrePipPreparer(null)
       HaiTvMediaCoordinator.registerWebViewRectProvider(null)

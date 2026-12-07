@@ -150,6 +150,7 @@ class HaiTvMediaBridge(
         var explicitPause = false;
         var lastUserInputAt = 0;
         var bgResumeTimer = null;
+        var bgWatchdogTimer = null;
 
         // Track genuine user taps/keys inside foreground UI
         ['pointerdown', 'touchstart', 'mousedown', 'keydown'].forEach(function(evt) {
@@ -161,7 +162,16 @@ class HaiTvMediaBridge(
         // Keep background media streaming by preventing page visibility auto-pause
         try {
           Object.defineProperty(document, 'hidden', { configurable: true, get: function() { return false; } });
+          Object.defineProperty(document, 'webkitHidden', { configurable: true, get: function() { return false; } });
           Object.defineProperty(document, 'visibilityState', { configurable: true, get: function() { return 'visible'; } });
+          Object.defineProperty(document, 'webkitVisibilityState', { configurable: true, get: function() { return 'visible'; } });
+          try {
+            Object.defineProperty(document, 'onvisibilitychange', { configurable: true, get: function() { return null; }, set: function() {} });
+          } catch (e) {}
+          try {
+            Object.defineProperty(window, 'onvisibilitychange', { configurable: true, get: function() { return null; }, set: function() {} });
+            Object.defineProperty(window, 'onpagehide', { configurable: true, get: function() { return null; }, set: function() {} });
+          } catch (e) {}
           var origDocAddEvent = document.addEventListener.bind(document);
           document.addEventListener = function(type, listener, options) {
             if (type === 'visibilitychange' || type === 'webkitvisibilitychange' || type === 'pagehide' || type === 'freeze') return;
@@ -295,25 +305,182 @@ class HaiTvMediaBridge(
           return null;
         }
 
+        function normalizeUrl(raw) {
+          if (!raw) return '';
+          var trimmed = String(raw).trim();
+          if (!trimmed || trimmed.indexOf('data:') === 0 && trimmed.length < 32) return '';
+          try {
+            return new URL(trimmed, window.location.href).href;
+          } catch (e) {
+            return '';
+          }
+        }
+
+        function cleanText(raw) {
+          if (!raw) return '';
+          var s = String(raw).replace(/\s+/g, ' ').trim();
+          if (s.length < 2 || s.length > 120) return '';
+          return s;
+        }
+
+        function firstText(selectors) {
+          for (var i = 0; i < selectors.length; i++) {
+            try {
+              var el = document.querySelector(selectors[i]);
+              if (el) {
+                var txt = cleanText(el.getAttribute('title') || el.getAttribute('aria-label') || el.textContent);
+                if (txt) return txt;
+              }
+            } catch (e) {}
+          }
+          return '';
+        }
+
         function resolveMetadata(media) {
-          var title = document.title || '';
+          var docTitle = cleanText(document.title || '');
+          var title = '';
           var subtitle = '';
           var artwork = '';
           try {
             var ms = navigator.mediaSession && navigator.mediaSession.metadata;
             if (ms) {
-              if (ms.title) title = ms.title;
-              if (ms.artist) subtitle = ms.artist;
-              else if (ms.album) subtitle = ms.album;
+              if (ms.title) title = cleanText(ms.title);
+              if (ms.artist) subtitle = cleanText(ms.artist);
+              else if (ms.album) subtitle = cleanText(ms.album);
               if (ms.artwork && ms.artwork.length > 0) {
-                artwork = ms.artwork[ms.artwork.length - 1].src || '';
+                for (var a = ms.artwork.length - 1; a >= 0; a--) {
+                  var cand = normalizeUrl(ms.artwork[a] && ms.artwork[a].src);
+                  if (cand) {
+                    artwork = cand;
+                    break;
+                  }
+                }
               }
             }
           } catch (e) {}
-          if (!artwork && media && media.poster) {
-            artwork = media.poster;
+
+          if (!title && media) {
+            title = cleanText(media.getAttribute('title') || media.getAttribute('aria-label'));
           }
-          return { title: title, subtitle: subtitle, artwork: artwork };
+
+          if (!title || title === docTitle) {
+            var activeDomTitle = firstText([
+              '[class*="player-title"]',
+              '[class*="playerTitle"]',
+              '[class*="now-playing"]',
+              '[class*="nowPlaying"]',
+              '[class*="channel-title"]',
+              '[class*="channelTitle"]',
+              '[class*="channel-name"]',
+              '[class*="channelName"]',
+              '[data-testid*="channel-name"]',
+              '[data-testid*="player-title"]',
+              '[aria-current="true"] h1, [aria-current="true"] h2, [aria-current="true"] h3, [aria-current="true"] [class*="title"], [aria-current="true"] [class*="name"]',
+              '[aria-selected="true"] h1, [aria-selected="true"] h2, [aria-selected="true"] h3, [aria-selected="true"] [class*="title"], [aria-selected="true"] [class*="name"]',
+              '[data-active="true"] [class*="title"], [data-active="true"] [class*="name"]',
+              '.active[class*="channel"] [class*="title"], .active[class*="channel"] [class*="name"]',
+              '[aria-current="true"], [aria-selected="true"], [data-active="true"]',
+              'main h1, main h2, header h1'
+            ]);
+            if (activeDomTitle) {
+              title = activeDomTitle;
+            }
+          }
+
+          if (!title) {
+            title = docTitle;
+          }
+
+          if (!subtitle) {
+            var activeSub = firstText([
+              '[class*="player-subtitle"]',
+              '[class*="playerSubtitle"]',
+              '[class*="channel-category"]',
+              '[class*="channelCategory"]',
+              '[class*="program-title"]',
+              '[class*="programTitle"]',
+              '[aria-current="true"] [class*="subtitle"], [aria-current="true"] [class*="category"], [aria-current="true"] p',
+              '[aria-selected="true"] [class*="subtitle"], [aria-selected="true"] [class*="category"], [aria-selected="true"] p',
+              '[data-active="true"] [class*="subtitle"], [data-active="true"] [class*="category"], [data-active="true"] p'
+            ]);
+            if (activeSub && activeSub !== title) {
+              subtitle = activeSub;
+            } else if (docTitle && title && docTitle !== title) {
+              subtitle = docTitle;
+            }
+          }
+
+          if (!artwork && media && media.poster) {
+            artwork = normalizeUrl(media.poster);
+          }
+          if (!artwork) {
+            var imgSelectors = [
+              '[aria-current="true"] img',
+              '[aria-selected="true"] img',
+              '[data-active="true"] img',
+              '.active[class*="channel"] img',
+              '[class*="player"] img[class*="logo"], [class*="player"] img[class*="channel"]',
+              '[class*="channel-logo"] img, img[class*="channel-logo"], img[class*="channelLogo"]'
+            ];
+            for (var s = 0; s < imgSelectors.length; s++) {
+              try {
+                var imgEl = document.querySelector(imgSelectors[s]);
+                var imgSrc = imgEl && (imgEl.currentSrc || imgEl.getAttribute('src'));
+                var resolvedImg = normalizeUrl(imgSrc);
+                if (resolvedImg) {
+                  artwork = resolvedImg;
+                  break;
+                }
+              } catch (e) {}
+            }
+          }
+          if (!artwork) {
+            var metaSelectors = [
+              'meta[property="og:image"]',
+              'meta[name="twitter:image"]',
+              'link[rel="apple-touch-icon"]',
+              'link[rel="icon"][sizes*="192"], link[rel="icon"][sizes*="180"], link[rel="icon"]'
+            ];
+            for (var m = 0; m < metaSelectors.length; m++) {
+              try {
+                var metaEl = document.querySelector(metaSelectors[m]);
+                var rawMeta = metaEl && (metaEl.getAttribute('content') || metaEl.getAttribute('href'));
+                var resolvedMeta = normalizeUrl(rawMeta);
+                if (resolvedMeta) {
+                  artwork = resolvedMeta;
+                  break;
+                }
+              } catch (e) {}
+            }
+          }
+
+          return { title: title || '', subtitle: subtitle || '', artwork: artwork || '' };
+        }
+
+        function stopBgWatchdog() {
+          if (bgWatchdogTimer) {
+            clearInterval(bgWatchdogTimer);
+            bgWatchdogTimer = null;
+          }
+        }
+
+        function startBgWatchdog() {
+          if (!appInBackground || !userWantedPlaying || explicitPause) {
+            stopBgWatchdog();
+            return;
+          }
+          if (bgWatchdogTimer) return;
+          bgWatchdogTimer = setInterval(function() {
+            if (!appInBackground || !userWantedPlaying || explicitPause) {
+              stopBgWatchdog();
+              return;
+            }
+            var target = pickActiveMedia();
+            if (target && target.paused && !target.ended && target.play) {
+              var p = target.play();
+              if (p && p.catch) p.catch(function(){});
+            }
+          }, 1000);
         }
 
         function scheduleBackgroundResume(media) {
@@ -328,6 +495,7 @@ class HaiTvMediaBridge(
             }
           };
           attemptResume();
+          startBgWatchdog();
           bgResumeTimer = setTimeout(function() {
             attemptResume();
             setTimeout(attemptResume, 300);
@@ -384,6 +552,7 @@ class HaiTvMediaBridge(
             activeMedia = e.target;
             userWantedPlaying = true;
             explicitPause = false;
+            if (appInBackground) startBgWatchdog();
             reportState(true);
           }
         }, true);
@@ -393,6 +562,7 @@ class HaiTvMediaBridge(
             activeMedia = e.target;
             userWantedPlaying = true;
             explicitPause = false;
+            if (appInBackground) startBgWatchdog();
             reportState(true);
           }
         }, true);
@@ -408,6 +578,7 @@ class HaiTvMediaBridge(
             }
             if (explicitPause || recentForegroundTap || !appInBackground) {
               userWantedPlaying = false;
+              stopBgWatchdog();
             }
             reportState(true);
           }
@@ -417,19 +588,32 @@ class HaiTvMediaBridge(
           if (e && e.target && (e.target.tagName === 'VIDEO' || e.target.tagName === 'AUDIO')) {
             userWantedPlaying = false;
             explicitPause = false;
+            stopBgWatchdog();
             reportState(true);
           }
         }, true);
 
-        var otherEvents = ['loadedmetadata', 'durationchange', 'seeked'];
+        var otherEvents = ['loadedmetadata', 'loadeddata', 'canplay', 'durationchange', 'seeked', 'resize'];
         for (var k = 0; k < otherEvents.length; k++) {
           document.addEventListener(otherEvents[k], function(e) {
             if (e && e.target && (e.target.tagName === 'VIDEO' || e.target.tagName === 'AUDIO')) {
               activeMedia = e.target;
+              if (isPipLayoutActive && window.__haitvControl && e.target.tagName === 'VIDEO') {
+                window.__haitvControl.applyInlineVideoFullscreen(e.target);
+              }
               reportState(true);
             }
           }, true);
         }
+
+        window.addEventListener('resize', function() {
+          if (isPipLayoutActive && window.__haitvControl) {
+            window.__haitvControl.refreshPipIsolation();
+            if (pipWrappedVideo && document.contains(pipWrappedVideo)) {
+              window.__haitvControl.applyInlineVideoFullscreen(pipWrappedVideo);
+            }
+          }
+        });
 
         document.addEventListener('timeupdate', function(e) {
           if (e && e.target && (e.target.tagName === 'VIDEO' || e.target.tagName === 'AUDIO')) {
@@ -468,13 +652,21 @@ class HaiTvMediaBridge(
             var m = pickActiveMedia();
             if (m && m.play) {
               var p = m.play();
-              if (p && p.catch) p.catch(function(){});
+              if (p && p.then) {
+                p.then(function() {
+                  if (appInBackground) startBgWatchdog();
+                  reportState(true);
+                }).catch(function() {
+                  reportState(true);
+                });
+              }
             }
             reportState(true);
           },
           pause: function() {
             explicitPause = true;
             userWantedPlaying = false;
+            stopBgWatchdog();
             if (bgResumeTimer) {
               clearTimeout(bgResumeTimer);
               bgResumeTimer = null;
@@ -509,6 +701,7 @@ class HaiTvMediaBridge(
           stop: function() {
             explicitPause = true;
             userWantedPlaying = false;
+            stopBgWatchdog();
             if (bgResumeTimer) {
               clearTimeout(bgResumeTimer);
               bgResumeTimer = null;
@@ -521,6 +714,11 @@ class HaiTvMediaBridge(
           },
           setAppBackground: function(inBg) {
             appInBackground = !!inBg;
+            if (!appInBackground) {
+              stopBgWatchdog();
+            } else if (userWantedPlaying && !explicitPause) {
+              startBgWatchdog();
+            }
             var m = pickActiveMedia();
             if (appInBackground && userWantedPlaying && !explicitPause && m && m.paused && !m.ended) {
               scheduleBackgroundResume(m);
@@ -588,13 +786,15 @@ class HaiTvMediaBridge(
               s.setProperty('right', '0', 'important');
               s.setProperty('bottom', '0', 'important');
               s.setProperty('left', '0', 'important');
-              s.setProperty('width', '100vw', 'important');
-              s.setProperty('height', '100vh', 'important');
-              s.setProperty('min-width', '100vw', 'important');
-              s.setProperty('min-height', '100vh', 'important');
-              s.setProperty('max-width', '100vw', 'important');
-              s.setProperty('max-height', '100vh', 'important');
+              s.setProperty('width', '100%', 'important');
+              s.setProperty('height', '100%', 'important');
+              s.setProperty('min-width', '0', 'important');
+              s.setProperty('min-height', '0', 'important');
+              s.setProperty('max-width', '100%', 'important');
+              s.setProperty('max-height', '100%', 'important');
+              s.setProperty('box-sizing', 'border-box', 'important');
               s.setProperty('object-fit', 'contain', 'important');
+              s.setProperty('object-position', 'center center', 'important');
               s.setProperty('transform', 'none', 'important');
               s.setProperty('translate', 'none', 'important');
               s.setProperty('border-radius', '0', 'important');
@@ -621,11 +821,11 @@ class HaiTvMediaBridge(
               pipStyleEl = document.createElement('style');
               pipStyleEl.id = '__haitv_pip_style__';
               pipStyleEl.textContent =
-                'html.__haitv_pip_root__, body.__haitv_pip_root__, html[data-haitv-pip-mode="1"], html[data-haitv-pip-mode="1"] body { margin: 0 !important; padding: 0 !important; width: 100vw !important; height: 100vh !important; overflow: hidden !important; background: #000 !important; }' +
+                'html.__haitv_pip_root__, body.__haitv_pip_root__, html[data-haitv-pip-mode="1"], html[data-haitv-pip-mode="1"] body { margin: 0 !important; padding: 0 !important; width: 100% !important; height: 100% !important; min-width: 0 !important; min-height: 0 !important; max-width: 100% !important; max-height: 100% !important; overflow: hidden !important; background: #000 !important; }' +
                 '.__haitv_pip_hidden__, [data-haitv-pip="hidden"] { display: none !important; visibility: hidden !important; opacity: 0 !important; pointer-events: none !important; }' +
                 '.__haitv_pip_ancestor__, [data-haitv-pip="ancestor"] { position: static !important; transform: none !important; translate: none !important; scale: none !important; rotate: none !important; will-change: auto !important; container-type: normal !important; isolation: auto !important; opacity: 1 !important; mix-blend-mode: normal !important; transform-style: flat !important; content-visibility: visible !important; filter: none !important; backdrop-filter: none !important; perspective: none !important; contain: none !important; clip: auto !important; clip-path: none !important; mask: none !important; -webkit-mask: none !important; overflow: visible !important; border-radius: 0 !important; margin: 0 !important; padding: 0 !important; border: 0 !important; width: auto !important; height: auto !important; min-width: 0 !important; min-height: 0 !important; max-width: none !important; max-height: none !important; aspect-ratio: auto !important; z-index: auto !important; background: transparent !important; }' +
                 '.__haitv_pip_ancestor__::before, .__haitv_pip_ancestor__::after, [data-haitv-pip="ancestor"]::before, [data-haitv-pip="ancestor"]::after { display: none !important; content: none !important; }' +
-                'html[data-haitv-pip-mode="1"] video.__haitv_pip_active__, html[data-haitv-pip-mode="1"] video[data-haitv-pip="active"] { position: fixed !important; inset: 0 !important; top: 0 !important; right: 0 !important; bottom: 0 !important; left: 0 !important; width: 100vw !important; height: 100vh !important; min-width: 100vw !important; min-height: 100vh !important; max-width: 100vw !important; max-height: 100vh !important; object-fit: contain !important; transform: none !important; translate: none !important; border-radius: 0 !important; margin: 0 !important; padding: 0 !important; background: transparent !important; z-index: 99999 !important; visibility: visible !important; display: block !important; opacity: 1 !important; }' +
+                'html[data-haitv-pip-mode="1"] video.__haitv_pip_active__, html[data-haitv-pip-mode="1"] video[data-haitv-pip="active"] { position: fixed !important; inset: 0 !important; top: 0 !important; right: 0 !important; bottom: 0 !important; left: 0 !important; width: 100% !important; height: 100% !important; min-width: 0 !important; min-height: 0 !important; max-width: 100% !important; max-height: 100% !important; box-sizing: border-box !important; object-fit: contain !important; object-position: center center !important; transform: none !important; translate: none !important; border-radius: 0 !important; margin: 0 !important; padding: 0 !important; background: transparent !important; z-index: 99999 !important; visibility: visible !important; display: block !important; opacity: 1 !important; }' +
                 'video.__haitv_pip_active__::-webkit-media-controls, video.__haitv_pip_active__::-webkit-media-controls-enclosure, video[data-haitv-pip="active"]::-webkit-media-controls, video[data-haitv-pip="active"]::-webkit-media-controls-enclosure { display: none !important; opacity: 0 !important; }';
               document.head && document.head.appendChild(pipStyleEl);
             }
