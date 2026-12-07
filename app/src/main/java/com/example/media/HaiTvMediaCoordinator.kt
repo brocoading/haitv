@@ -28,9 +28,6 @@ object HaiTvMediaCoordinator {
   private val _isPipTransitioning = MutableStateFlow(false)
   val isPipTransitioning: StateFlow<Boolean> = _isPipTransitioning.asStateFlow()
 
-  private val _isFullscreenActive = MutableStateFlow(false)
-  val isFullscreenActive: StateFlow<Boolean> = _isFullscreenActive.asStateFlow()
-
   @Volatile var videoSourceRect: Rect? = null
   @Volatile private var isServiceRunning = false
   private val serviceStartPending = AtomicBoolean(false)
@@ -39,8 +36,6 @@ object HaiTvMediaCoordinator {
   @Volatile private var webViewRectProvider: (() -> Rect?)? = null
   @Volatile private var webViewRefreshAction: (() -> Unit)? = null
   @Volatile private var webViewTrimMemoryAction: ((Int) -> Unit)? = null
-  @Volatile private var commandExecutor: ((MediaCommandEvent) -> Unit)? = null
-  @Volatile private var exitFullscreenAction: ((Boolean) -> Boolean)? = null
 
   fun registerPrePipPreparer(preparer: ((fromUserLeave: Boolean, onReady: () -> Unit) -> Unit)?) {
     prePipPreparer = preparer
@@ -62,21 +57,6 @@ object HaiTvMediaCoordinator {
     webViewTrimMemoryAction = action
   }
 
-  fun registerCommandExecutor(executor: ((MediaCommandEvent) -> Unit)?) {
-    commandExecutor = executor
-  }
-
-  fun registerExitFullscreenAction(action: ((Boolean) -> Boolean)?) {
-    exitFullscreenAction = action
-  }
-
-  fun setFullscreenActive(active: Boolean) {
-    _isFullscreenActive.value = active
-  }
-
-  fun exitFullscreenForPip(immediateHide: Boolean = false): Boolean =
-    exitFullscreenAction?.invoke(immediateHide) == true
-
   fun trimMemory(level: Int) {
     webViewTrimMemoryAction?.invoke(level)
   }
@@ -97,7 +77,6 @@ object HaiTvMediaCoordinator {
     if (preparer != null) {
       preparer(fromUserLeave, onReady)
     } else {
-      exitFullscreenForPip(immediateHide = fromUserLeave)
       dispatchCommand(MediaCommand.ENTER_PIP_LAYOUT)
       onReady()
     }
@@ -114,6 +93,7 @@ object HaiTvMediaCoordinator {
   }
 
   fun updateSnapshot(appContext: Context, next: MediaPlaybackSnapshot) {
+    val previous = _snapshot.value
     _snapshot.value = next
 
     if (next.hasActiveMedia && next.isPlaying && !isServiceRunning) {
@@ -127,34 +107,18 @@ object HaiTvMediaCoordinator {
           serviceStartPending.set(false)
         }
       }
-    }
-  }
-
-  fun forceNotificationRefresh(appContext: Context) {
-    val current = _snapshot.value
-    if (!current.hasActiveMedia) return
-    val intent =
-      Intent(appContext, HaiTvMediaService::class.java).apply {
-        action = HaiTvMediaService.ACTION_REFRESH_NOTIFICATION
-      }
-    if (isServiceRunning) {
+    } else if (!next.hasActiveMedia && previous.hasActiveMedia && (isServiceRunning || serviceStartPending.get())) {
+      serviceStartPending.set(false)
+      val intent =
+        Intent(appContext, HaiTvMediaService::class.java).apply {
+          action = HaiTvMediaService.ACTION_STOP
+        }
       runCatching { appContext.startService(intent) }
-    } else if (serviceStartPending.compareAndSet(false, true)) {
-      val started = runCatching { ContextCompat.startForegroundService(appContext, intent) }.isSuccess
-      if (!started) {
-        serviceStartPending.set(false)
-      }
     }
   }
 
   fun dispatchCommand(command: MediaCommand, positionMs: Long = 0L) {
-    val event = MediaCommandEvent(command = command, positionMs = positionMs)
-    val executor = commandExecutor
-    if (executor != null) {
-      executor(event)
-    } else {
-      _commands.tryEmit(event)
-    }
+    _commands.tryEmit(MediaCommandEvent(command = command, positionMs = positionMs))
   }
 
   fun requestPip(enter: Boolean) {
@@ -175,9 +139,7 @@ object HaiTvMediaCoordinator {
   fun clearMedia(appContext: Context) {
     _snapshot.value = MediaPlaybackSnapshot()
     _isPipTransitioning.value = false
-    _isFullscreenActive.value = false
     videoSourceRect = null
-    serviceStartPending.set(false)
     if (isServiceRunning) {
       val intent =
         Intent(appContext, HaiTvMediaService::class.java).apply {

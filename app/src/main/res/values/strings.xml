@@ -7,8 +7,7 @@
     <string name="offline_illustration_cd">Offline signal illustration</string>
     <string name="retry_button">Retry Connection</string>
     <string name="go_home_button">Back to Home</string>
-    <string name="continue_button">Open Player</string>
-    <string name="slow_load_hint">Taking longer than usual…</string>
+    <string name="reload_cd">Reload page</string>
     <string name="brand_logo_cd">HaiTV Logo</string>
     <string name="error_code_prefix">Error:</string>
 
